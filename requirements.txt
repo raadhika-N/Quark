@@ -1,0 +1,10 @@
+# Pinned base dependencies for Quark (P0)
+# For CPU-only installs (local laptop or CI), run:
+#   pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
+numpy==2.5.5
+PyYAML==6.0.4
+matplotlib==3.11.2
+datasets==5.2.0
+huggingface_hub==2.6.0
+pytest==9.2.0

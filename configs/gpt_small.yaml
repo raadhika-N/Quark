@@ -1,0 +1,24 @@
+# Primary GPU pretraining configuration (10-30M parameter model)
+# Used for Kaggle T4 GPU pretraining runs on TinyStories subset.
+
+seed: 42
+
+model:
+  vocab_size: 8192       # BPE vocabulary size for TinyStories
+  n_layers: 6            # Number of transformer decoder blocks
+  n_heads: 6             # Attention heads (d_model / n_heads = 64 dims per head)
+  d_model: 384           # Embedding / hidden dimension (~13.9M total params)
+  context_length: 256    # Maximum sequence length in tokens
+  dropout: 0.1           # Regularization dropout rate
+  tie_weights: true      # Share weights between token embedding and output head
+
+training:
+  batch_size: 32
+  max_steps: 5000
+  learning_rate: 0.0003
+  warmup_steps: 200
+  weight_decay: 0.1
+  grad_clip: 1.0
+  fp16: true             # Enabled for Kaggle/Colab T4 GPU (no bf16 support on T4)
+  eval_interval: 250
+  checkpoint_interval_minutes: 12

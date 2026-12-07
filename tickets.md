@@ -34,11 +34,12 @@ T-01 ─┬─► T-02 ──► T-03 ─┐
 - **Target:** 5–6 Dec (~3 hrs)
 - **Blocked by:** None
 - **Blocks:** T-02, T-04
+- **Status:** Local setup, Open Decisions #1–#3, Kaggle GPU (`2 × Tesla T4`), and Hugging Face (`HF_TOKEN`) verified; ready to commit and push for CI run.
 - **Description:** Resolve Open Decisions #1–#3 (pretraining corpus, tokenizer approach, logging tool). Scaffold the repository layout (`src/`, `configs/`, `tests/`, `notebooks/`, `reports/`, `.github/workflows/`), pin base dependencies in `requirements.txt`, add YAML config stubs (`configs/config_cpu.yaml`, `configs/gpt_small.yaml`), verify Kaggle T4 GPU + Hugging Face token, and set up GitHub Actions CI running `pytest` on CPU.
 - **Acceptance Criteria:**
-  - Open Decisions #1–#3 recorded in repo config/notes.
-  - Kaggle GPU smoke test passes; HF token verified.
-  - GitHub Actions CI runs and passes a smoke CPU test.
+  - [x] Open Decisions #1–#3 recorded in repo config/notes (`PRD.md` Section 5).
+  - [x] Kaggle GPU smoke test passes (`2 × Tesla T4`); HF token verified (`HF_TOKEN` via Kaggle Secrets).
+  - [ ] GitHub Actions CI runs and passes a smoke CPU test (workflow added; verify green run after push).
 - **Expected Outcome:** Working dev/CI/cloud environment ready for vertical-slice implementation.
 
 ---

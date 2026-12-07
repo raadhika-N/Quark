@@ -1,0 +1,24 @@
+# CPU-only fallback configuration (1-3M parameter model)
+# Used for local testing on laptop CPU and automated GitHub Actions CI.
+
+seed: 42
+
+model:
+  vocab_size: 2048       # Small vocabulary for fast local BPE + CPU runs
+  n_layers: 4            # Number of transformer decoder blocks
+  n_heads: 4             # Attention heads (d_model / n_heads = 32 dims per head)
+  d_model: 128           # Embedding / hidden dimension
+  context_length: 128    # Maximum sequence length in tokens
+  dropout: 0.1           # Regularization dropout rate
+  tie_weights: true      # Share weights between token embedding and output head
+
+training:
+  batch_size: 8
+  max_steps: 200
+  learning_rate: 0.0003
+  warmup_steps: 20
+  weight_decay: 0.1
+  grad_clip: 1.0
+  fp16: false            # Must be false on CPU (fp16 mixed precision is for GPU)
+  eval_interval: 50
+  checkpoint_interval_minutes: 10

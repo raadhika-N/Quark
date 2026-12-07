@@ -1,0 +1,36 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Datasets and tokenized binary/cache files
+data/
+*.bin
+*.npy
+*.parquet
+*.arrow
+
+# Model weights and checkpoints
+checkpoints/
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+
+# Logs and temporary outputs (keep reports/ tracked)
+*.log
+wandb/
+
+# Secrets and environment variables (never commit API keys or HF tokens)
+.env
+.env.*
+*.pem
+*.key
+hf_token.txt
