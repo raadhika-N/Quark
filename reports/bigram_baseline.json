@@ -1,0 +1,17 @@
+{
+  "model": "bigram",
+  "dataset": "tinyshakespeare",
+  "data_dir": "data/tinyshakespeare",
+  "vocab_size": 2048,
+  "alpha": 1.0,
+  "train_tokens": 319840,
+  "val_tokens": 37586,
+  "num_transitions": 37585,
+  "val_loss": 5.993548846728412,
+  "perplexity": 400.8345893131239,
+  "loss_unit": "nats",
+  "timestamp_utc": "2026-12-10T16:49:52.706722+00:00",
+  "git_commit": "c2d94dc7c2ff7e47123bad66b7a6d2210cdeaa56",
+  "python_version": "3.12.3",
+  "numpy_version": "2.5.5"
+}
