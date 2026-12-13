@@ -431,3 +431,638 @@ def test_train_overfit_one_batch_with_config_cpu_yaml_reaches_near_zero(
     assert result["final_train_loss"] == pytest.approx(final_loss, abs=1e-6)
     assert final_loss < 0.1
 
+
+def test_train_resume_matches_uninterrupted_run_and_appends_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopping at step S and resuming at S+1 matches an uninterrupted run exactly."""
+    from src.train.checkpoint import load_checkpoint
+    from src.train.data import StepDataLoader
+
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+
+    # Uninterrupted reference run (with dropout > 0 so RNG restore is exercised too).
+    ref_cfg = _tiny_config(max_steps=6, eval_interval=2, eval_batches=2, warmup_steps=2)
+    ref_cfg["model"]["dropout"] = 0.1
+    ref_ckpt_dir = tmp_path / "ref_ckpt"
+    ref_log = tmp_path / "ref.csv"
+
+    recorded_batches: list[tuple[str, int]] = []
+    real_get_batch = StepDataLoader.get_batch
+
+    def spy_get_batch(self: StepDataLoader, split: str, step: int) -> Any:
+        recorded_batches.append((split, step))
+        return real_get_batch(self, split, step)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(StepDataLoader, "get_batch", spy_get_batch)
+
+    train(
+        config=ref_cfg,
+        data_dir=data_dir,
+        log_path=ref_log,
+        device="cpu",
+        checkpoint_dir=ref_ckpt_dir,
+    )
+    ref_train_batches = [step for split, step in recorded_batches if split == "train"]
+    ref_final_weights = load_checkpoint(ref_ckpt_dir / "latest.pt")["model_state_dict"]
+
+    # Split run: steps 0..2, then auto-resume steps 3..5.
+    recorded_batches.clear()
+    split_ckpt_dir = tmp_path / "split_ckpt"
+    split_log = tmp_path / "split.csv"
+
+    part1_cfg = _tiny_config(max_steps=3, eval_interval=2, eval_batches=2, warmup_steps=2)
+    part1_cfg["model"]["dropout"] = 0.1
+    train(
+        config=part1_cfg,
+        data_dir=data_dir,
+        log_path=split_log,
+        device="cpu",
+        checkpoint_dir=split_ckpt_dir,
+    )
+    assert load_checkpoint(split_ckpt_dir / "latest.pt")["step"] == 2
+
+    part2_cfg = _tiny_config(max_steps=6, eval_interval=2, eval_batches=2, warmup_steps=2)
+    part2_cfg["model"]["dropout"] = 0.1
+    train(
+        config=part2_cfg,
+        data_dir=data_dir,
+        log_path=split_log,
+        device="cpu",
+        checkpoint_dir=split_ckpt_dir,
+    )
+    split_train_batches = [step for split, step in recorded_batches if split == "train"]
+    assert split_train_batches == ref_train_batches == [0, 1, 2, 3, 4, 5]
+
+    with ref_log.open("r", encoding="utf-8", newline="") as f:
+        ref_train_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+    with split_log.open("r", encoding="utf-8", newline="") as f:
+        split_train_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+
+    assert len(split_train_rows) == 6
+    for ref_row, split_row in zip(ref_train_rows, split_train_rows, strict=True):
+        assert int(split_row["step"]) == int(ref_row["step"])
+        assert float(split_row["learning_rate"]) == pytest.approx(float(ref_row["learning_rate"]))
+        assert float(split_row["train_loss"]) == pytest.approx(float(ref_row["train_loss"]), abs=1e-6)
+        assert float(split_row["grad_norm"]) == pytest.approx(float(ref_row["grad_norm"]), abs=1e-6)
+
+    import torch
+
+    resumed_final_weights = load_checkpoint(split_ckpt_dir / "latest.pt")["model_state_dict"]
+    for key, ref_tensor in ref_final_weights.items():
+        assert torch.allclose(resumed_final_weights[key], ref_tensor, atol=1e-6)
+
+
+def test_train_resume_trims_uncheckpointed_csv_rows_after_crash(tmp_path: Path) -> None:
+    """If CSV logged rows past the saved checkpoint step before a crash, resume trims them."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "crash.csv"
+
+    train(
+        config=_tiny_config(max_steps=3, eval_interval=3, eval_batches=1),
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+
+    # Simulate step 3 being flushed to CSV before checkpointing crashed.
+    with log_path.open("a", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=LOG_FIELDNAMES)
+        writer.writerow(
+            {
+                "step": 3,
+                "split": "train",
+                "train_loss": "999.000000",
+                "val_loss": "",
+                "learning_rate": "0.001",
+                "tokens_per_sec": "1.00",
+                "grad_norm": "1.000000",
+                "elapsed_sec": "0.1000",
+            }
+        )
+
+    train(
+        config=_tiny_config(max_steps=6, eval_interval=3, eval_batches=1),
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+
+    with log_path.open("r", encoding="utf-8", newline="") as f:
+        train_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+
+    assert [int(r["step"]) for r in train_rows] == [0, 1, 2, 3, 4, 5]
+    assert float(train_rows[3]["train_loss"]) != pytest.approx(999.0)
+
+
+def test_train_resume_already_completed_returns_cleanly(tmp_path: Path) -> None:
+    """Resuming a checkpoint with step + 1 >= max_steps performs no extra work or writes."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "done.csv"
+    cfg = _tiny_config(max_steps=4, eval_interval=2, eval_batches=1)
+
+    train(config=cfg, data_dir=data_dir, log_path=log_path, device="cpu", checkpoint_dir=ckpt_dir)
+
+    csv_before = log_path.read_text(encoding="utf-8")
+    ckpt_before = (ckpt_dir / "latest.pt").read_bytes()
+
+    result = train(
+        config=cfg, data_dir=data_dir, log_path=log_path, device="cpu", checkpoint_dir=ckpt_dir
+    )
+
+    assert result["steps"] == 0
+    assert log_path.read_text(encoding="utf-8") == csv_before
+    assert (ckpt_dir / "latest.pt").read_bytes() == ckpt_before
+
+
+def test_train_periodic_checkpoint_and_sync_callback_receives_final_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Periodic saves trigger on monotonic elapsed time and sync_fn only sees latest.pt."""
+    from src.train import train as train_module
+    from src.train.checkpoint import load_checkpoint
+
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "sync.csv"
+    cfg = _tiny_config(max_steps=4, eval_interval=2, eval_batches=1)
+    cfg["training"]["checkpoint_interval_minutes"] = 1
+
+    clock = {"now": 0.0}
+
+    def fake_monotonic() -> float:
+        clock["now"] += 35.0
+        return clock["now"]
+
+    monkeypatch.setattr(train_module.time, "monotonic", fake_monotonic)
+
+    synced: list[tuple[Path, int]] = []
+
+    def sync_spy(path: Path) -> None:
+        assert path == ckpt_dir / "latest.pt"
+        assert path.exists()
+        assert not path.name.endswith(".tmp")
+        synced.append((path, load_checkpoint(path)["step"]))
+
+    train(
+        config=cfg,
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+        sync_fn=sync_spy,
+    )
+
+    # At least one mid-run periodic save and the final step (step 3) must have been synced.
+    synced_steps = [step for _, step in synced]
+    assert len(synced_steps) >= 2
+    assert synced_steps[-1] == 3
+    assert any(step < 3 for step in synced_steps)
+
+
+def test_train_no_resume_ignores_existing_checkpoint(tmp_path: Path) -> None:
+    """resume=False starts from step 0 even when latest.pt already exists."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    cfg = _tiny_config(max_steps=3, eval_interval=3, eval_batches=1)
+
+    train(
+        config=cfg,
+        data_dir=data_dir,
+        log_path=tmp_path / "first.csv",
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+    second_log = tmp_path / "second.csv"
+    train(
+        config=cfg,
+        data_dir=data_dir,
+        log_path=second_log,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+        resume=False,
+    )
+
+    with second_log.open("r", encoding="utf-8", newline="") as f:
+        train_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+    assert [int(r["step"]) for r in train_rows] == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "bad_interval", [0, -5, float("nan"), float("inf"), float("-inf")]
+)
+def test_train_rejects_invalid_checkpoint_interval_minutes_without_creating_csv(
+    tmp_path: Path, bad_interval: int | float
+) -> None:
+    """Non-finite or non-positive checkpoint_interval_minutes raises ValueError before creating CSV."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    log_path = tmp_path / "should_not_exist.csv"
+    cfg = _tiny_config()
+    cfg["training"]["checkpoint_interval_minutes"] = bad_interval
+
+    with pytest.raises(ValueError, match="checkpoint_interval_minutes"):
+        train(config=cfg, data_dir=data_dir, log_path=log_path, device="cpu")
+    assert not log_path.exists()
+
+
+def test_cli_checkpoint_dir_auto_resumes_and_supports_no_resume(tmp_path: Path) -> None:
+    """CLI --checkpoint-dir auto-resumes from latest.pt and --no-resume restarts from step 0."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "cli_resume.csv"
+
+    cfg1_path = tmp_path / "part1.yaml"
+    cfg1_path.write_text(
+        yaml.safe_dump(_tiny_config(max_steps=2, eval_interval=2, eval_batches=1)),
+        encoding="utf-8",
+    )
+    proc1 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "src.train.train",
+            "--config",
+            str(cfg1_path),
+            "--data-dir",
+            str(data_dir),
+            "--log-path",
+            str(log_path),
+            "--device",
+            "cpu",
+            "--checkpoint-dir",
+            str(ckpt_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc1.returncode == 0, proc1.stderr
+
+    cfg2_path = tmp_path / "part2.yaml"
+    cfg2_path.write_text(
+        yaml.safe_dump(_tiny_config(max_steps=4, eval_interval=2, eval_batches=1)),
+        encoding="utf-8",
+    )
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "src.train.train",
+            "--config",
+            str(cfg2_path),
+            "--data-dir",
+            str(data_dir),
+            "--log-path",
+            str(log_path),
+            "--device",
+            "cpu",
+            "--checkpoint-dir",
+            str(ckpt_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+
+    with log_path.open("r", encoding="utf-8", newline="") as f:
+        train_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+    assert [int(r["step"]) for r in train_rows] == [0, 1, 2, 3]
+
+    fresh_log = tmp_path / "cli_no_resume.csv"
+    proc3 = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "src.train.train",
+            "--config",
+            str(cfg1_path),
+            "--data-dir",
+            str(data_dir),
+            "--log-path",
+            str(fresh_log),
+            "--device",
+            "cpu",
+            "--checkpoint-dir",
+            str(ckpt_dir),
+            "--no-resume",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc3.returncode == 0, proc3.stderr
+    with fresh_log.open("r", encoding="utf-8", newline="") as f:
+        fresh_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+    assert [int(r["step"]) for r in fresh_rows] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "bad_value"),
+    [
+        ("model", "d_model", 64),
+        ("model", "context_length", 8),
+        ("model", "n_layers", 3),
+        ("model", "vocab_size", 32),
+        ("training", "batch_size", 2),
+        (None, "seed", 99),
+    ],
+)
+def test_train_resume_rejects_incompatible_config_without_modifying_csv(
+    tmp_path: Path, section: str | None, key: str, bad_value: int
+) -> None:
+    """Resuming with incompatible architecture, batch_size, or seed raises ValueError."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "resume_guard.csv"
+
+    base_cfg = _tiny_config(max_steps=2, eval_interval=2, eval_batches=1)
+    train(
+        config=base_cfg,
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+    csv_before = log_path.read_text(encoding="utf-8")
+
+    bad_cfg = _tiny_config(max_steps=4, eval_interval=2, eval_batches=1)
+    if section is None:
+        bad_cfg[key] = bad_value
+    else:
+        bad_cfg[section][key] = bad_value
+
+    with pytest.raises(ValueError, match=key):
+        train(
+            config=bad_cfg,
+            data_dir=data_dir,
+            log_path=log_path,
+            device="cpu",
+            checkpoint_dir=ckpt_dir,
+        )
+    assert log_path.read_text(encoding="utf-8") == csv_before
+
+
+def test_train_resume_allows_extending_max_steps_and_tuning_interval(tmp_path: Path) -> None:
+    """Resuming allows increasing max_steps and changing checkpoint_interval_minutes."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "extend.csv"
+
+    cfg1 = _tiny_config(max_steps=2, eval_interval=2, eval_batches=1)
+    cfg1["training"]["checkpoint_interval_minutes"] = 10
+    train(config=cfg1, data_dir=data_dir, log_path=log_path, device="cpu", checkpoint_dir=ckpt_dir)
+
+    cfg2 = _tiny_config(max_steps=4, eval_interval=2, eval_batches=1)
+    cfg2["training"]["checkpoint_interval_minutes"] = 5
+    result = train(
+        config=cfg2, data_dir=data_dir, log_path=log_path, device="cpu", checkpoint_dir=ckpt_dir
+    )
+    assert result["steps"] == 2
+
+    with log_path.open("r", encoding="utf-8", newline="") as f:
+        train_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+    assert [int(r["step"]) for r in train_rows] == [0, 1, 2, 3]
+
+
+def test_train_no_resume_resets_existing_csv_to_avoid_duplicate_steps(tmp_path: Path) -> None:
+    """Explicit resume=False with checkpoint_dir resets an existing CSV before starting at 0."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "reset.csv"
+
+    train(
+        config=_tiny_config(max_steps=3, eval_interval=3, eval_batches=1),
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+    train(
+        config=_tiny_config(max_steps=2, eval_interval=2, eval_batches=1),
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+        resume=False,
+    )
+
+    raw_lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+    assert raw_lines[0] == ",".join(LOG_FIELDNAMES)
+    with log_path.open("r", encoding="utf-8", newline="") as f:
+        train_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+    assert [int(r["step"]) for r in train_rows] == [0, 1]
+
+
+def test_cli_sync_dir_and_hf_repo_id_both_execute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Passing both --sync-dir and --hf-repo-id executes both sync adapters on finalized latest.pt."""
+    from src.train import train as train_module
+
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    sync_dir = tmp_path / "drive_sync"
+    log_path = tmp_path / "both_sync.csv"
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(_tiny_config(max_steps=2, eval_interval=2, eval_batches=1)),
+        encoding="utf-8",
+    )
+
+    hf_calls: list[dict[str, Any]] = []
+
+    def fake_hf_sync(path: Path, repo_id: str, private: bool = True) -> None:
+        assert path == ckpt_dir / "latest.pt"
+        assert path.exists()
+        hf_calls.append({"path": path, "repo_id": repo_id, "private": private})
+
+    monkeypatch.setattr(train_module, "sync_to_hf_hub", fake_hf_sync)
+
+    train_module.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--data-dir",
+            str(data_dir),
+            "--log-path",
+            str(log_path),
+            "--device",
+            "cpu",
+            "--checkpoint-dir",
+            str(ckpt_dir),
+            "--sync-dir",
+            str(sync_dir),
+            "--hf-repo-id",
+            "radhika/quark-test",
+        ]
+    )
+
+    assert (sync_dir / "latest.pt").exists()
+    assert (sync_dir / "latest.pt").read_bytes() == (ckpt_dir / "latest.pt").read_bytes()
+    assert hf_calls == [
+        {
+            "path": ckpt_dir / "latest.pt",
+            "repo_id": "radhika/quark-test",
+            "private": True,
+        }
+    ]
+
+
+def test_train_sync_failure_propagates_and_preserves_local_checkpoint(tmp_path: Path) -> None:
+    """If sync_fn raises, the error propagates loudly and finalized latest.pt remains intact."""
+    from src.train.checkpoint import load_checkpoint
+
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "sync_fail.csv"
+    cfg = _tiny_config(max_steps=2, eval_interval=2, eval_batches=1)
+
+    def failing_sync(_path: Path) -> None:
+        raise RuntimeError("simulated hub outage")
+
+    with pytest.raises(RuntimeError, match="simulated hub outage"):
+        train(
+            config=cfg,
+            data_dir=data_dir,
+            log_path=log_path,
+            device="cpu",
+            checkpoint_dir=ckpt_dir,
+            sync_fn=failing_sync,
+        )
+
+    ckpt_path = ckpt_dir / "latest.pt"
+    assert ckpt_path.exists()
+    assert not ckpt_path.with_name(f"{ckpt_path.name}.tmp").exists()
+    assert load_checkpoint(ckpt_path)["step"] == 1
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--sync-dir", "backup"],
+        ["--hf-repo-id", "radhika/quark-test"],
+        ["--checkpoint-dir", "ckpt", "--hf-repo-id", "   "],
+    ],
+)
+def test_cli_rejects_sync_flags_without_checkpoint_dir_or_blank_repo_id(
+    tmp_path: Path, extra_args: list[str]
+) -> None:
+    """CLI rejects sync flags without --checkpoint-dir and rejects blank --hf-repo-id."""
+    from src.train import train as train_module
+
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(_tiny_config(max_steps=2, eval_interval=2, eval_batches=1)),
+        encoding="utf-8",
+    )
+
+    argv = [
+        "--config",
+        str(cfg_path),
+        "--data-dir",
+        str(data_dir),
+        "--log-path",
+        str(tmp_path / "should_not_exist.csv"),
+        "--device",
+        "cpu",
+        *extra_args,
+    ]
+    with pytest.raises(SystemExit) as exc_info:
+        train_module.main(argv)
+    assert exc_info.value.code != 0
+
+
+def test_train_resume_drops_torn_trailing_csv_row_and_keeps_valid_rows(
+    tmp_path: Path,
+) -> None:
+    """A torn/non-integer trailing CSV row left by a crash is dropped cleanly on resume."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "torn.csv"
+
+    train(
+        config=_tiny_config(max_steps=3, eval_interval=3, eval_batches=1),
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write("not-an-int,train,1.23\n")
+        f.write("3,trai")  # simulated torn partial write
+
+    train(
+        config=_tiny_config(max_steps=6, eval_interval=3, eval_batches=1),
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+
+    with log_path.open("r", encoding="utf-8", newline="") as f:
+        train_rows = [r for r in csv.DictReader(f) if r["split"] == "train"]
+    assert [int(r["step"]) for r in train_rows] == [0, 1, 2, 3, 4, 5]
+
+
+def test_train_resume_normalizes_tie_weights_default_and_batch_size_type(
+    tmp_path: Path,
+) -> None:
+    """Resuming treats omitted tie_weights as True and compares normalized int(batch_size)."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "norm.csv"
+
+    cfg1 = _tiny_config(max_steps=2, eval_interval=2, eval_batches=1)
+    train(config=cfg1, data_dir=data_dir, log_path=log_path, device="cpu", checkpoint_dir=ckpt_dir)
+
+    cfg2 = _tiny_config(max_steps=4, eval_interval=2, eval_batches=1)
+    del cfg2["model"]["tie_weights"]
+    cfg2["training"]["batch_size"] = "4"  # normalized to int(4)
+    result = train(
+        config=cfg2, data_dir=data_dir, log_path=log_path, device="cpu", checkpoint_dir=ckpt_dir
+    )
+    assert result["steps"] == 2
+
+
+def test_train_resume_already_completed_cleans_torn_csv_row(tmp_path: Path) -> None:
+    """Even when start_step >= max_steps, torn/extra CSV rows past the checkpoint are dropped."""
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "done_torn.csv"
+    cfg = _tiny_config(max_steps=4, eval_interval=2, eval_batches=1)
+
+    train(config=cfg, data_dir=data_dir, log_path=log_path, device="cpu", checkpoint_dir=ckpt_dir)
+    clean_csv = log_path.read_text(encoding="utf-8")
+
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write("bad-step,train,0.0\n")
+
+    result = train(
+        config=cfg, data_dir=data_dir, log_path=log_path, device="cpu", checkpoint_dir=ckpt_dir
+    )
+    assert result["steps"] == 0
+    assert log_path.read_text(encoding="utf-8") == clean_csv
+

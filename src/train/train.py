@@ -1,10 +1,12 @@
-"""Core pretraining loop, LR schedule, CSV logging, and sanity gate (T-05)."""
+"""Core pretraining loop, LR schedule, CSV logging, and checkpoint/resume (T-05, T-06)."""
 
 import argparse
 import csv
+import io
 import math
 import random
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,15 @@ import torch
 import yaml
 
 from src.model.gpt import GPT
+from src.train.checkpoint import (
+    atomic_write,
+    capture_rng_state,
+    load_checkpoint,
+    restore_rng_state,
+    save_checkpoint,
+    sync_to_dir,
+    sync_to_hf_hub,
+)
 from src.train.data import StepDataLoader
 
 LOG_FIELDNAMES: list[str] = [
@@ -63,14 +74,120 @@ def _set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _open_csv_logger(log_path: Path) -> tuple[Any, csv.DictWriter]:
+_RESUME_MODEL_KEYS: tuple[str, ...] = (
+    "vocab_size",
+    "n_layers",
+    "n_heads",
+    "d_model",
+    "context_length",
+    "tie_weights",
+)
+
+
+def _validate_resume_config(saved_config: dict[str, Any], current_config: dict[str, Any]) -> None:
+    """Reject resuming from a checkpoint with incompatible architecture, batch_size, or seed."""
+    mismatches: list[str] = []
+
+    saved_seed = int(saved_config.get("seed", 42))
+    current_seed = int(current_config.get("seed", 42))
+    if saved_seed != current_seed:
+        mismatches.append(f"seed (saved={saved_seed}, current={current_seed})")
+
+    saved_model = saved_config.get("model", {})
+    current_model = current_config.get("model", {})
+    for key in _RESUME_MODEL_KEYS:
+        saved_val = saved_model.get(key, True if key == "tie_weights" else None)
+        current_val = current_model.get(key, True if key == "tie_weights" else None)
+        if saved_val != current_val:
+            mismatches.append(f"model.{key} (saved={saved_val}, current={current_val})")
+
+    saved_bs = saved_config.get("training", {}).get("batch_size")
+    current_bs = current_config.get("training", {}).get("batch_size")
+    try:
+        saved_bs_norm = int(saved_bs) if saved_bs is not None else None
+        current_bs_norm = int(current_bs) if current_bs is not None else None
+    except (TypeError, ValueError):
+        saved_bs_norm, current_bs_norm = saved_bs, current_bs
+    if saved_bs_norm != current_bs_norm:
+        mismatches.append(f"training.batch_size (saved={saved_bs}, current={current_bs})")
+
+    if mismatches:
+        raise ValueError(
+            "Incompatible config for resume: " + "; ".join(mismatches)
+        )
+
+
+def _open_csv_logger(log_path: Path, overwrite: bool = False) -> tuple[Any, csv.DictWriter]:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not log_path.exists() or log_path.stat().st_size == 0
-    file_handle = log_path.open("a", encoding="utf-8", newline="")
+    mode = "w" if overwrite else "a"
+    write_header = overwrite or not log_path.exists() or log_path.stat().st_size == 0
+    file_handle = log_path.open(mode, encoding="utf-8", newline="")
     writer = csv.DictWriter(file_handle, fieldnames=LOG_FIELDNAMES)
     if write_header:
         writer.writeheader()
     return file_handle, writer
+
+
+def _truncate_csv_after_step(log_path: Path, max_step: int) -> None:
+    """Atomically drop torn/malformed rows and rows with ``step > max_step`` after a crash."""
+    if not log_path.exists() or log_path.stat().st_size == 0:
+        return
+    with log_path.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames is None:
+            return
+        fieldnames = list(reader.fieldnames)
+        rows = list(reader)
+
+    kept: list[dict[str, str]] = []
+    for row in rows:
+        if None in row or any(row.get(name) is None for name in fieldnames):
+            continue
+        try:
+            row_step = int(row["step"])
+        except (TypeError, ValueError):
+            continue
+        if row_step <= max_step:
+            kept.append(row)
+
+    if len(kept) == len(rows):
+        return
+
+    def _write_csv(raw_f: Any) -> None:
+        text_f = io.TextIOWrapper(raw_f, encoding="utf-8", newline="")
+        try:
+            writer = csv.DictWriter(text_f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(kept)
+            text_f.flush()
+        finally:
+            text_f.detach()
+
+    atomic_write(log_path, _write_csv)
+
+
+def _save_and_sync_checkpoint(
+    ckpt_path: Path,
+    step: int,
+    config: dict[str, Any],
+    model: GPT,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+    use_fp16: bool,
+    sync_fn: Callable[[Path], None] | None,
+) -> None:
+    """Finalize local checkpoint first, then run optional sync (errors propagate loudly)."""
+    payload = {
+        "step": step,
+        "config": config,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scaler_state_dict": scaler.state_dict() if use_fp16 else None,
+        "rng_state": capture_rng_state(),
+    }
+    save_checkpoint(ckpt_path, payload)
+    if sync_fn is not None:
+        sync_fn(ckpt_path)
 
 
 def _evaluate(
@@ -107,11 +224,15 @@ def train(
     device: str | torch.device = "cpu",
     min_lr_ratio: float = 0.1,
     overfit_one_batch: bool = False,
+    checkpoint_dir: Path | str | None = None,
+    resume: bool = True,
+    sync_fn: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Run the pretraining loop and log structured metrics to CSV (append-only).
 
     Optional training config / argument defaults not listed in PRD Section 10.1:
     - ``training.eval_batches`` (default ``4``): validation batches averaged per eval event.
+    - ``training.checkpoint_interval_minutes`` (default ``10``): periodic checkpoint interval.
     - ``min_lr_ratio`` (default ``0.1``): minimum cosine-decayed LR as a fraction of peak LR.
     """
     seed = int(config.get("seed", 42))
@@ -128,6 +249,7 @@ def train(
     grad_clip = float(train_cfg["grad_clip"])
     eval_interval = int(train_cfg["eval_interval"])
     eval_batches = int(train_cfg.get("eval_batches", 4))
+    checkpoint_interval_minutes = float(train_cfg.get("checkpoint_interval_minutes", 10))
     context_length = int(model_cfg["context_length"])
 
     if batch_size <= 0:
@@ -138,6 +260,11 @@ def train(
         raise ValueError(f"eval_interval must be positive, got {eval_interval}")
     if eval_batches <= 0:
         raise ValueError(f"eval_batches must be positive, got {eval_batches}")
+    if not math.isfinite(checkpoint_interval_minutes) or checkpoint_interval_minutes <= 0:
+        raise ValueError(
+            "checkpoint_interval_minutes must be finite and positive, "
+            f"got {checkpoint_interval_minutes}"
+        )
     if warmup_steps < 0:
         raise ValueError(f"warmup_steps must be non-negative, got {warmup_steps}")
     if not (0.0 <= min_lr_ratio <= 1.0):
@@ -168,15 +295,48 @@ def train(
     )
     scaler = torch.amp.GradScaler(torch_device.type, enabled=use_fp16)
 
+    ckpt_path = Path(checkpoint_dir) / "latest.pt" if checkpoint_dir is not None else None
+    start_step = 0
+    resumed_rng_state: dict[str, Any] | None = None
+    if ckpt_path is not None and resume and ckpt_path.exists():
+        ckpt = load_checkpoint(ckpt_path)
+        _validate_resume_config(ckpt["config"], config)
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if use_fp16 and ckpt["scaler_state_dict"] is not None:
+            scaler.load_state_dict(ckpt["scaler_state_dict"])
+        start_step = int(ckpt["step"]) + 1
+        resumed_rng_state = ckpt["rng_state"]
+
+    log_file_path = Path(log_path)
+    if start_step > 0:
+        _truncate_csv_after_step(log_file_path, max_step=start_step - 1)
+
+    if start_step >= max_steps:
+        return {
+            "steps": 0,
+            "final_train_loss": None,
+            "final_val_loss": None,
+            "model_training_mode": model.training,
+        }
+
     tokens_per_step = batch_size * context_length
     fixed_batch = loader.get_batch("train", step=0) if overfit_one_batch else None
     start_time = time.perf_counter()
+    checkpoint_interval_sec = checkpoint_interval_minutes * 60.0
+    last_save_time = time.monotonic()
+    last_saved_step: int | None = None
     final_train_loss: float | None = None
     final_val_loss: float | None = None
 
-    file_handle, writer = _open_csv_logger(Path(log_path))
+    if resumed_rng_state is not None:
+        restore_rng_state(resumed_rng_state)
+
+    file_handle, writer = _open_csv_logger(
+        log_file_path, overwrite=(ckpt_path is not None and not resume)
+    )
     try:
-        for step in range(max_steps):
+        for step in range(start_step, max_steps):
             step_start = time.perf_counter()
             lr = get_lr(step, peak_lr, warmup_steps, max_steps, min_lr_ratio=min_lr_ratio)
             for param_group in optimizer.param_groups:
@@ -243,11 +403,39 @@ def train(
                     }
                 )
                 file_handle.flush()
+
+            if ckpt_path is not None and (
+                time.monotonic() - last_save_time >= checkpoint_interval_sec
+            ):
+                _save_and_sync_checkpoint(
+                    ckpt_path=ckpt_path,
+                    step=step,
+                    config=config,
+                    model=model,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    use_fp16=use_fp16,
+                    sync_fn=sync_fn,
+                )
+                last_saved_step = step
+                last_save_time = time.monotonic()
+
+        if ckpt_path is not None and last_saved_step != max_steps - 1:
+            _save_and_sync_checkpoint(
+                ckpt_path=ckpt_path,
+                step=max_steps - 1,
+                config=config,
+                model=model,
+                optimizer=optimizer,
+                scaler=scaler,
+                use_fp16=use_fp16,
+                sync_fn=sync_fn,
+            )
     finally:
         file_handle.close()
 
     return {
-        "steps": max_steps,
+        "steps": max_steps - start_step,
         "final_train_loss": final_train_loss,
         "final_val_loss": final_val_loss,
         "model_training_mode": model.training,
@@ -281,10 +469,51 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Repeat a single batch to verify loss drops near zero.",
     )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        default=None,
+        help="Directory for rolling latest.pt checkpoints (disabled when omitted).",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Start from step 0 even if latest.pt exists in --checkpoint-dir.",
+    )
+    parser.add_argument(
+        "--hf-repo-id",
+        type=str,
+        default=None,
+        help="Optional private Hugging Face Hub repo ID to sync finalized checkpoints to.",
+    )
+    parser.add_argument(
+        "--sync-dir",
+        type=Path,
+        default=None,
+        help="Optional directory (e.g. Google Drive) to atomically copy finalized checkpoints to.",
+    )
     args = parser.parse_args(argv)
+
+    if (args.sync_dir is not None or args.hf_repo_id is not None) and args.checkpoint_dir is None:
+        parser.error("--sync-dir and --hf-repo-id require --checkpoint-dir")
+    if args.hf_repo_id is not None and not args.hf_repo_id.strip():
+        parser.error("--hf-repo-id must be a non-empty string")
 
     with args.config.open("r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
+
+    sync_fn: Callable[[Path], None] | None = None
+    if args.sync_dir is not None or args.hf_repo_id is not None:
+        sync_dir = args.sync_dir
+        hf_repo_id = args.hf_repo_id
+
+        def _sync(ckpt_path: Path) -> None:
+            if sync_dir is not None:
+                sync_to_dir(ckpt_path, sync_dir)
+            if hf_repo_id is not None:
+                sync_to_hf_hub(ckpt_path, repo_id=hf_repo_id, private=True)
+
+        sync_fn = _sync
 
     train(
         config=config,
@@ -292,6 +521,9 @@ def main(argv: list[str] | None = None) -> None:
         log_path=args.log_path,
         device=args.device,
         overfit_one_batch=args.overfit_one_batch,
+        checkpoint_dir=args.checkpoint_dir,
+        resume=not args.no_resume,
+        sync_fn=sync_fn,
     )
 
 
