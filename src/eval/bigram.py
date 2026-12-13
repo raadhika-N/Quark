@@ -8,14 +8,12 @@ import json
 import math
 from pathlib import Path
 import platform
-import subprocess
 from typing import Any
 
 import numpy as np
 
+from src.eval._common import REPO_ROOT, format_data_dir, get_git_commit, load_token_split
 from src.tokenizer.bpe import Tokenizer
-
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 @dataclass(frozen=True)
@@ -108,28 +106,6 @@ def _load_vocab_size(data_dir: Path) -> int:
     )
 
 
-def _load_token_split(path: Path) -> np.ndarray:
-    """Load a little-endian uint16 tokenized binary split."""
-    if not path.exists():
-        raise FileNotFoundError(f"Missing tokenized split file: {path}")
-    return np.fromfile(path, dtype="<u2")
-
-
-def _get_git_commit() -> str | None:
-    """Return the current git HEAD commit hash, or None if unavailable."""
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return result.stdout.strip() or None
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
 def run_bigram_baseline(
     data_dir: Path,
     output_path: Path,
@@ -137,18 +113,14 @@ def run_bigram_baseline(
 ) -> dict[str, Any]:
     """Fit BigramModel on train.bin, evaluate on val.bin, and write JSON report."""
     vocab_size = _load_vocab_size(data_dir)
-    train_tokens = _load_token_split(data_dir / "train.bin")
-    val_tokens = _load_token_split(data_dir / "val.bin")
+    train_tokens = load_token_split(data_dir / "train.bin")
+    val_tokens = load_token_split(data_dir / "val.bin")
 
     model = BigramModel(vocab_size=vocab_size, alpha=alpha)
     model.fit(train_tokens)
     metrics = model.evaluate(val_tokens)
 
-    resolved_dir = data_dir.resolve()
-    try:
-        data_dir_str = resolved_dir.relative_to(REPO_ROOT).as_posix()
-    except ValueError:
-        data_dir_str = str(data_dir)
+    data_dir_str = format_data_dir(data_dir)
 
     report: dict[str, Any] = {
         "model": "bigram",
@@ -163,7 +135,7 @@ def run_bigram_baseline(
         "perplexity": metrics.perplexity,
         "loss_unit": "nats",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "git_commit": _get_git_commit(),
+        "git_commit": get_git_commit(),
         "python_version": platform.python_version(),
         "numpy_version": np.__version__,
     }

@@ -39,6 +39,11 @@ class GPT(nn.Module):
         if tie_weights:
             self.lm_head.weight = self.token_embedding.weight
 
+    @property
+    def vocab_size(self) -> int:
+        """Return the model vocabulary size."""
+        return int(self.lm_head.out_features)
+
     def num_parameters(self) -> int:
         """Return the count of unique trainable parameters (excluding buffers)."""
         seen_ptrs: set[int] = set()

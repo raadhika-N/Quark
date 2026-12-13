@@ -327,3 +327,10 @@ def test_gpt_forward_works_with_and_without_weight_tying() -> None:
         logits, loss = model(idx)
         assert logits.shape == (batch_size, seq_len, cfg["vocab_size"])
         assert loss is None
+
+
+def test_gpt_exposes_vocab_size_property() -> None:
+    """GPT exposes a public read-only vocab_size property matching config."""
+    cfg = _load_cpu_config()["model"]
+    model = GPT(cfg)
+    assert model.vocab_size == cfg["vocab_size"]

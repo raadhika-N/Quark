@@ -16,7 +16,24 @@ from src.eval.perplexity import (
 )
 from src.eval.sample import run_sampling, sample_tokens
 from src.model.gpt import GPT
+from src.tokenizer.bpe import Tokenizer
 from src.train.checkpoint import capture_rng_state, save_checkpoint
+
+
+def _save_test_checkpoint(
+    path: Path, model: GPT, config: dict[str, object], step: int = 1
+) -> None:
+    save_checkpoint(
+        path,
+        {
+            "step": step,
+            "config": config,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": {},
+            "scaler_state_dict": None,
+            "rng_state": capture_rng_state(),
+        },
+    )
 
 
 def _make_tiny_gpt(vocab_size: int = 16, context_length: int = 4) -> GPT:
@@ -100,17 +117,7 @@ def test_run_perplexity_eval_loads_checkpoint_and_writes_json_report(tmp_path: P
     torch.manual_seed(7)
     model = GPT(config)
     ckpt_path = tmp_path / "latest.pt"
-    save_checkpoint(
-        ckpt_path,
-        {
-            "step": 12,
-            "config": config,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": {},
-            "scaler_state_dict": None,
-            "rng_state": capture_rng_state(),
-        },
-    )
+    _save_test_checkpoint(ckpt_path, model, config, step=12)
 
     data_dir = tmp_path / "tinydata"
     data_dir.mkdir()
@@ -155,6 +162,86 @@ def test_evaluate_perplexity_device_inference_and_mismatch_error() -> None:
         evaluate_perplexity(model, tokens, batch_size=2, device="meta")
 
 
+@pytest.mark.parametrize(
+    ("requested", "model_device", "should_match"),
+    [
+        ("cuda", torch.device("cuda:0"), True),
+        ("cuda:0", torch.device("cuda:0"), True),
+        ("cuda:1", torch.device("cuda:0"), False),
+        ("cuda", torch.device("cuda:1"), False),
+        ("cpu", torch.device("cpu"), True),
+    ],
+)
+def test_normalize_and_validate_device_handles_cuda_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    requested: str,
+    model_device: torch.device,
+    should_match: bool,
+) -> None:
+    """Unindexed 'cuda' matches current CUDA device (0), while 'cuda:1' never matches 'cuda:0'."""
+    from src.eval import perplexity as ppl_mod
+
+    monkeypatch.setattr(ppl_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(ppl_mod.torch.cuda, "current_device", lambda: 0)
+
+    if should_match:
+        resolved = ppl_mod._resolve_eval_device(requested, model_device)
+        assert resolved == model_device
+    else:
+        with pytest.raises(ValueError, match="device"):
+            ppl_mod._resolve_eval_device(requested, model_device)
+
+
+def test_run_perplexity_eval_cuda_passes_none_or_matches_indexed_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_perplexity_eval(device='cuda') must not crash when model lands on cuda:0."""
+    from src.eval import perplexity as ppl_mod
+
+    config = {
+        "seed": 42,
+        "model": {
+            "vocab_size": 16,
+            "n_layers": 1,
+            "n_heads": 2,
+            "d_model": 8,
+            "context_length": 4,
+            "dropout": 0.0,
+            "tie_weights": True,
+        },
+        "training": {"batch_size": 2},
+    }
+    model = GPT(config)
+    ckpt_path = tmp_path / "latest.pt"
+    _save_test_checkpoint(ckpt_path, model, config, step=1)
+    data_dir = tmp_path / "d"
+    data_dir.mkdir()
+    np.array([0, 1, 2, 3, 4], dtype="<u2").tofile(data_dir / "val.bin")
+
+    seen_eval_devices: list[object] = []
+
+    def _fake_eval(model: GPT, val_tokens: object, context_length: int | None = None, batch_size: int = 8, device: object = None) -> PerplexityMetrics:
+        seen_eval_devices.append(device)
+        return PerplexityMetrics(val_loss=1.0, perplexity=math.e, num_tokens=4, num_batches=1)
+
+    monkeypatch.setattr(
+        ppl_mod,
+        "load_model_from_checkpoint",
+        lambda path, device="cpu": (model, {"step": 1, "config": config}),
+    )
+    monkeypatch.setattr(ppl_mod, "evaluate_perplexity", _fake_eval)
+
+    report = run_perplexity_eval(
+        checkpoint_path=ckpt_path,
+        data_dir=data_dir,
+        output_path=tmp_path / "out.json",
+        batch_size=2,
+        device="cuda",
+    )
+    assert math.isfinite(report["val_loss"])
+    assert seen_eval_devices == [None]
+
+
 def test_evaluate_perplexity_rejects_out_of_range_token_ids() -> None:
     """Validation tokens outside [0, vocab_size) raise ValueError before forward pass."""
     model = _make_tiny_gpt(vocab_size=16, context_length=4)
@@ -178,17 +265,7 @@ def test_run_perplexity_eval_supports_flat_checkpoint_config(tmp_path: Path) -> 
     torch.manual_seed(3)
     model = GPT(flat_config)
     ckpt_path = tmp_path / "flat.pt"
-    save_checkpoint(
-        ckpt_path,
-        {
-            "step": 4,
-            "config": flat_config,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": {},
-            "scaler_state_dict": None,
-            "rng_state": capture_rng_state(),
-        },
-    )
+    _save_test_checkpoint(ckpt_path, model, flat_config, step=4)
 
     data_dir = tmp_path / "flatdata"
     data_dir.mkdir()
@@ -241,6 +318,23 @@ def test_sample_tokens_rejects_invalid_inputs() -> None:
         sample_tokens(model, [1], max_new_tokens=2, temperature=-0.1)
     with pytest.raises(ValueError):
         sample_tokens(model, [1], max_new_tokens=2, temperature=1.0, top_k=0)
+    with pytest.raises(ValueError, match="vocab_size"):
+        sample_tokens(model, [16], max_new_tokens=1)
+    with pytest.raises(ValueError, match="vocab_size"):
+        sample_tokens(model, [-1], max_new_tokens=1)
+
+
+def test_run_sampling_validates_decoding_args_before_file_io(tmp_path: Path) -> None:
+    """Invalid decoding args fail with ValueError before touching nonexistent files."""
+    missing_ckpt = tmp_path / "does_not_exist.pt"
+    missing_tok = tmp_path / "does_not_exist.json"
+
+    with pytest.raises(ValueError, match="max_new_tokens"):
+        run_sampling(missing_ckpt, missing_tok, ["A"], max_new_tokens=-1)
+    with pytest.raises(ValueError, match="temperature"):
+        run_sampling(missing_ckpt, missing_tok, ["A"], temperature=-0.5)
+    with pytest.raises(ValueError, match="top_k"):
+        run_sampling(missing_ckpt, missing_tok, ["A"], top_k=0)
 
 
 def test_sample_tokens_top_k_one_matches_greedy_when_logits_are_tied() -> None:
@@ -265,7 +359,6 @@ def test_run_sampling_passes_full_torch_device_to_generator(
 ) -> None:
     """run_sampling must preserve the full torch.device (including index) for torch.Generator."""
     from src.eval import sample as sample_mod
-    from src.tokenizer.bpe import Tokenizer
 
     tok = Tokenizer()
     tok_path = tmp_path / "tokenizer.json"
@@ -286,17 +379,7 @@ def test_run_sampling_passes_full_torch_device_to_generator(
     }
     model = GPT(config)
     ckpt_path = tmp_path / "latest.pt"
-    save_checkpoint(
-        ckpt_path,
-        {
-            "step": 1,
-            "config": config,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": {},
-            "scaler_state_dict": None,
-            "rng_state": capture_rng_state(),
-        },
-    )
+    _save_test_checkpoint(ckpt_path, model, config, step=1)
 
     captured_devices: list[object] = []
     real_generator = torch.Generator
@@ -329,8 +412,6 @@ def test_run_sampling_passes_full_torch_device_to_generator(
 
 def test_run_sampling_end_to_end_cpu_config_writes_json_report(tmp_path: Path) -> None:
     """run_sampling loads a self-contained checkpoint + tokenizer and writes a JSON report."""
-    from src.tokenizer.bpe import Tokenizer
-
     tokenizer = Tokenizer()
     tokenizer_path = tmp_path / "tokenizer.json"
     tokenizer.save(tokenizer_path)
@@ -351,17 +432,7 @@ def test_run_sampling_end_to_end_cpu_config_writes_json_report(tmp_path: Path) -
     torch.manual_seed(42)
     model = GPT(config)
     ckpt_path = tmp_path / "latest.pt"
-    save_checkpoint(
-        ckpt_path,
-        {
-            "step": 5,
-            "config": config,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": {},
-            "scaler_state_dict": None,
-            "rng_state": capture_rng_state(),
-        },
-    )
+    _save_test_checkpoint(ckpt_path, model, config, step=5)
 
     output_path = tmp_path / "reports" / "samples.json"
     result = run_sampling(
@@ -394,8 +465,6 @@ def test_run_sampling_end_to_end_cpu_config_writes_json_report(tmp_path: Path) -
 
 def test_run_sampling_rejects_mismatched_tokenizer_vocab_size(tmp_path: Path) -> None:
     """run_sampling raises ValueError when tokenizer and checkpoint vocab sizes differ."""
-    from src.tokenizer.bpe import Tokenizer
-
     tokenizer = Tokenizer()  # vocab_size == 256
     tokenizer_path = tmp_path / "tokenizer.json"
     tokenizer.save(tokenizer_path)
@@ -415,17 +484,7 @@ def test_run_sampling_rejects_mismatched_tokenizer_vocab_size(tmp_path: Path) ->
     }
     model = GPT(config)
     ckpt_path = tmp_path / "mismatch.pt"
-    save_checkpoint(
-        ckpt_path,
-        {
-            "step": 1,
-            "config": config,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": {},
-            "scaler_state_dict": None,
-            "rng_state": capture_rng_state(),
-        },
-    )
+    _save_test_checkpoint(ckpt_path, model, config, step=1)
 
     with pytest.raises(ValueError, match="vocab_size"):
         run_sampling(

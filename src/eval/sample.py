@@ -11,16 +11,23 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from src.eval._common import REPO_ROOT
 from src.eval.perplexity import load_model_from_checkpoint
 from src.model.gpt import GPT
 from src.tokenizer.bpe import Tokenizer
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
-
-def _decode_safe(tokenizer: Tokenizer, token_ids: Sequence[int]) -> str:
-    """Decode token IDs to UTF-8, replacing incomplete trailing byte sequences if needed."""
-    return tokenizer.decode(list(token_ids), errors="replace")
+def _validate_sampling_params(
+    max_new_tokens: int,
+    temperature: float,
+    top_k: int | None,
+) -> None:
+    if max_new_tokens < 0:
+        raise ValueError(f"max_new_tokens must be non-negative, got {max_new_tokens}")
+    if not math.isfinite(temperature) or temperature < 0.0:
+        raise ValueError(f"temperature must be finite and >= 0, got {temperature}")
+    if top_k is not None and top_k < 1:
+        raise ValueError(f"top_k must be >= 1 when set, got {top_k}")
 
 
 def sample_tokens(
@@ -34,12 +41,13 @@ def sample_tokens(
     """Generate token IDs starting from ``prompt_ids`` using temperature and top-k decoding."""
     if not prompt_ids:
         raise ValueError("prompt_ids must be non-empty")
-    if max_new_tokens < 0:
-        raise ValueError(f"max_new_tokens must be non-negative, got {max_new_tokens}")
-    if not math.isfinite(temperature) or temperature < 0.0:
-        raise ValueError(f"temperature must be finite and >= 0, got {temperature}")
-    if top_k is not None and top_k < 1:
-        raise ValueError(f"top_k must be >= 1 when set, got {top_k}")
+    _validate_sampling_params(max_new_tokens, temperature, top_k)
+
+    vocab_size = model.vocab_size
+    if any(token_id < 0 or token_id >= vocab_size for token_id in prompt_ids):
+        raise ValueError(
+            f"prompt_ids contains token IDs outside [0, {vocab_size}) (model vocab_size={vocab_size})"
+        )
 
     device = next(model.parameters()).device
     idx = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
@@ -87,6 +95,7 @@ def run_sampling(
     """Generate text samples from a checkpoint and optionally save them as JSON."""
     if not prompts:
         raise ValueError("prompts must be non-empty")
+    _validate_sampling_params(max_new_tokens, temperature, top_k)
 
     ckpt_path = Path(checkpoint_path)
     tok_path = Path(tokenizer_path)
@@ -96,11 +105,10 @@ def run_sampling(
     model, ckpt = load_model_from_checkpoint(ckpt_path, device=device)
     tokenizer = Tokenizer.load(tok_path)
 
-    model_vocab_size = int(model.lm_head.out_features)
-    if tokenizer.vocab_size != model_vocab_size:
+    if tokenizer.vocab_size != model.vocab_size:
         raise ValueError(
             f"Tokenizer vocab_size ({tokenizer.vocab_size}) does not match "
-            f"checkpoint model vocab_size ({model_vocab_size})"
+            f"checkpoint model vocab_size ({model.vocab_size})"
         )
 
     torch_device = torch.device(device)
@@ -124,8 +132,8 @@ def run_sampling(
         samples.append(
             {
                 "prompt": prompt,
-                "text": _decode_safe(tokenizer, full_ids),
-                "generated_text": _decode_safe(tokenizer, new_ids),
+                "text": tokenizer.decode(full_ids, errors="replace"),
+                "generated_text": tokenizer.decode(new_ids, errors="replace"),
                 "num_prompt_tokens": len(prompt_ids),
                 "num_generated_tokens": len(new_ids),
             }

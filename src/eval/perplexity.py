@@ -15,17 +15,15 @@ import json
 import math
 from pathlib import Path
 import platform
-import subprocess
 from typing import Any
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from src.eval._common import REPO_ROOT, format_data_dir, get_git_commit, load_token_split
 from src.model.gpt import GPT
 from src.train.checkpoint import load_checkpoint
-
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def load_model_from_checkpoint(
@@ -41,20 +39,6 @@ def load_model_from_checkpoint(
     return model, ckpt
 
 
-def _get_git_commit() -> str | None:
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return result.stdout.strip() or None
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
 @dataclass(frozen=True)
 class PerplexityMetrics:
     """Validation cross-entropy loss and perplexity metrics."""
@@ -64,6 +48,30 @@ class PerplexityMetrics:
     num_tokens: int
     num_batches: int
     loss_unit: str = "nats"
+
+
+def _normalize_device(device: torch.device) -> torch.device:
+    """Resolve unindexed ``cuda`` devices to the current CUDA device index."""
+    if device.type == "cuda" and device.index is None:
+        index = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        return torch.device("cuda", index)
+    return device
+
+
+def _resolve_eval_device(
+    device: str | torch.device | None,
+    model_device: torch.device,
+) -> torch.device:
+    """Return validated evaluation device, inferring ``model_device`` when ``device`` is None."""
+    if device is None:
+        return model_device
+    requested = _normalize_device(torch.device(device))
+    actual = _normalize_device(model_device)
+    if requested != actual:
+        raise ValueError(
+            f"Requested device {requested} does not match model device {actual}"
+        )
+    return actual
 
 
 def evaluate_perplexity(
@@ -93,21 +101,14 @@ def evaluate_perplexity(
     if tokens.numel() < 2:
         raise ValueError(f"val_tokens must contain at least 2 tokens, got {tokens.numel()}")
 
-    vocab_size = int(model.lm_head.out_features)
+    vocab_size = model.vocab_size
     if int(tokens.min().item()) < 0 or int(tokens.max().item()) >= vocab_size:
         raise ValueError(
             f"val_tokens contains token IDs outside [0, {vocab_size}) (model vocab_size={vocab_size})"
         )
 
     model_device = next(model.parameters()).device
-    if device is None:
-        torch_device = model_device
-    else:
-        torch_device = torch.device(device)
-        if torch_device != model_device:
-            raise ValueError(
-                f"Requested device {torch_device} does not match model device {model_device}"
-            )
+    torch_device = _resolve_eval_device(device, model_device)
 
     total_targets = tokens.numel() - 1
     num_full_chunks = total_targets // effective_ctx
@@ -184,25 +185,17 @@ def run_perplexity_eval(
     """Evaluate a checkpoint on ``<data_dir>/val.bin`` and write a JSON report."""
     ckpt_path = Path(checkpoint_path)
     dataset_dir = Path(data_dir)
-    val_path = dataset_dir / "val.bin"
-    if not val_path.exists():
-        raise FileNotFoundError(f"Missing tokenized split file: {val_path}")
-
-    val_tokens = np.fromfile(val_path, dtype="<u2")
+    val_tokens = load_token_split(dataset_dir / "val.bin")
     model, ckpt = load_model_from_checkpoint(ckpt_path, device=device)
     metrics = evaluate_perplexity(
         model=model,
         val_tokens=val_tokens,
         context_length=model.context_length,
         batch_size=batch_size,
-        device=device,
+        device=None,
     )
 
-    resolved_dir = dataset_dir.resolve()
-    try:
-        data_dir_str = resolved_dir.relative_to(REPO_ROOT).as_posix()
-    except ValueError:
-        data_dir_str = str(dataset_dir)
+    data_dir_str = format_data_dir(dataset_dir)
 
     report: dict[str, Any] = {
         "model": "gpt",
@@ -210,7 +203,7 @@ def run_perplexity_eval(
         "checkpoint_step": int(ckpt["step"]),
         "dataset": dataset_dir.name,
         "data_dir": data_dir_str,
-        "vocab_size": int(model.lm_head.out_features),
+        "vocab_size": model.vocab_size,
         "context_length": model.context_length,
         "val_tokens": int(len(val_tokens)),
         "num_tokens": metrics.num_tokens,
@@ -220,7 +213,7 @@ def run_perplexity_eval(
         "loss_unit": metrics.loss_unit,
         "eval_mode": "sequential_non_overlapping",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "git_commit": _get_git_commit(),
+        "git_commit": get_git_commit(),
         "python_version": platform.python_version(),
         "torch_version": torch.__version__,
     }
