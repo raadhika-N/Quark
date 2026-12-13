@@ -163,3 +163,12 @@ def test_load_rejects_merge_referencing_undefined_token(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError):
         Tokenizer.load(path)
+
+
+def test_decode_errors_parameter_preserves_strict_default() -> None:
+    """decode defaults to strict UTF-8 and supports errors='replace' for invalid bytes."""
+    tokenizer = Tokenizer()
+    invalid_utf8_ids = [0x61, 0xFF]  # 'a' followed by invalid UTF-8 byte
+    with pytest.raises(UnicodeDecodeError):
+        tokenizer.decode(invalid_utf8_ids)
+    assert tokenizer.decode(invalid_utf8_ids, errors="replace") == "a\ufffd"

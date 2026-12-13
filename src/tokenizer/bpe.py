@@ -60,7 +60,7 @@ class Tokenizer:
             ids = _merge_pair(ids, best_pair, best_rank)
         return ids
 
-    def decode(self, ids: list[int]) -> str:
+    def decode(self, ids: list[int], errors: str = "strict") -> str:
         """Decode a list of token IDs back into a UTF-8 string."""
         chunks: list[bytes] = []
         for token_id in ids:
@@ -70,7 +70,7 @@ class Tokenizer:
                     f"Token ID {token_id} out of range [0, {self.vocab_size - 1}]"
                 )
             chunks.append(token_bytes)
-        return b"".join(chunks).decode("utf-8")
+        return b"".join(chunks).decode("utf-8", errors=errors)
 
     def save(self, path: Path | str) -> None:
         """Serialize the tokenizer's merge rules to a JSON file."""
