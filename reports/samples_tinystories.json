@@ -1,0 +1,26 @@
+{
+  "checkpoint": "/tmp/t08_hf/latest.pt",
+  "checkpoint_step": 4999,
+  "tokenizer": "data/tinystories/tokenizer.json",
+  "max_new_tokens": 120,
+  "temperature": 0.8,
+  "top_k": 40,
+  "seed": 42,
+  "timestamp_utc": "2026-12-14T17:14:10.438754+00:00",
+  "samples": [
+    {
+      "prompt": "Once upon a time",
+      "text": "Once upon a timeon your friendss and to not for my room song him, \"What do you youran he had to play with it!\"\n\nMom. They can cars. They play. They wanted to see them.\nOnce upon a time there was a her doll were all hopped in the same in the first. They learned that they decided to make Lily who loved to very not started to bath.\n\nMolly hoped their room. They wanted to have a dog. They wanted to took them. They wanted to get her mommy bird play. They saw a big svel. He gave them their friends. He did not that day. He smile and up and is what they decided to go will play. \n\nMolly get many things we are wanted to pick up the so the girl girl some for the new ",
+      "generated_text": "on your friendss and to not for my room song him, \"What do you youran he had to play with it!\"\n\nMom. They can cars. They play. They wanted to see them.\nOnce upon a time there was a her doll were all hopped in the same in the first. They learned that they decided to make Lily who loved to very not started to bath.\n\nMolly hoped their room. They wanted to have a dog. They wanted to took them. They wanted to get her mommy bird play. They saw a big svel. He gave them their friends. He did not that day. He smile and up and is what they decided to go will play. \n\nMolly get many things we are wanted to pick up the so the girl girl some for the new ",
+      "num_prompt_tokens": 2,
+      "num_generated_tokens": 120
+    },
+    {
+      "prompt": "Lily found a little",
+      "text": "Lily found a littletter in to make a cars. Can I limuted the you get birds were car. She is sad. They want. They make them them and said, \"Don't worry, Lily.\"\n\nTim and Sue tried to felt bad. He wished play in the t. She gave them.\n\n\"I'm e. They took their room. They did not have a with a go.\n\n\"Come very not gave them.\n\n\"Look. He is good was surprised. He go to the park. They some of the pot. We in the Lily blue.\n\n\"No, hide.\"\n\nSara and Lily Lily.\n\n\"It is Benpretty. He is happy their cart!\" the hin. They laughed and felt bad. They hoped their car and hugged Tom. He is Ben. They ",
+      "generated_text": "tter in to make a cars. Can I limuted the you get birds were car. She is sad. They want. They make them them and said, \"Don't worry, Lily.\"\n\nTim and Sue tried to felt bad. He wished play in the t. She gave them.\n\n\"I'm e. They took their room. They did not have a with a go.\n\n\"Come very not gave them.\n\n\"Look. He is good was surprised. He go to the park. They some of the pot. We in the Lily blue.\n\n\"No, hide.\"\n\nSara and Lily Lily.\n\n\"It is Benpretty. He is happy their cart!\" the hin. They laughed and felt bad. They hoped their car and hugged Tom. He is Ben. They ",
+      "num_prompt_tokens": 4,
+      "num_generated_tokens": 120
+    }
+  ]
+}

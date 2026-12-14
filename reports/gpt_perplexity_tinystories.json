@@ -1,0 +1,20 @@
+{
+  "model": "gpt",
+  "checkpoint": "/tmp/t08_hf/latest.pt",
+  "checkpoint_step": 4999,
+  "dataset": "tinystories",
+  "data_dir": "data/tinystories",
+  "vocab_size": 8192,
+  "context_length": 256,
+  "val_tokens": 148529,
+  "num_tokens": 148528,
+  "num_batches": 74,
+  "val_loss": 7.003659149214303,
+  "perplexity": 1100.653253366573,
+  "loss_unit": "nats",
+  "eval_mode": "sequential_non_overlapping",
+  "timestamp_utc": "2026-12-14T17:14:04.354484+00:00",
+  "git_commit": "6260610e94fde7a7132da8c10b440ff9d8a894db",
+  "python_version": "3.12.3",
+  "torch_version": "2.15.0+cpu"
+}

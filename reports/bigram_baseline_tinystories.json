@@ -1,0 +1,17 @@
+{
+  "model": "bigram",
+  "dataset": "tinystories",
+  "data_dir": "data/tinystories",
+  "vocab_size": 8192,
+  "alpha": 1.0,
+  "train_tokens": 1333363,
+  "val_tokens": 148529,
+  "num_transitions": 148528,
+  "val_loss": 7.302165506794229,
+  "perplexity": 1483.5090005157872,
+  "loss_unit": "nats",
+  "timestamp_utc": "2026-12-14T17:09:54.994946+00:00",
+  "git_commit": "6260610e94fde7a7132da8c10b440ff9d8a894db",
+  "python_version": "3.12.3",
+  "numpy_version": "2.5.5"
+}
