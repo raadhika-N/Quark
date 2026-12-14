@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import random
+import sys
+import time
 from urllib.request import urlretrieve
 
 import numpy as np
@@ -148,14 +150,40 @@ def prepare_dataset(
         documents, seed=seed, val_fraction=val_fraction
     )
     bpe_train_docs = _select_bpe_training_docs(train_docs, max_bpe_chars=max_bpe_chars)
+    print(
+        f"[prepare] Training BPE tokenizer (vocab_size={vocab_size}, bpe_docs={len(bpe_train_docs)})...",
+        file=sys.stderr,
+        flush=True,
+    )
+    t0 = time.perf_counter()
     tokenizer = train(bpe_train_docs, vocab_size=vocab_size)
     tokenizer.save(out_dir / "tokenizer.json")
+    print(
+        f"[prepare] Trained tokenizer (vocab_size={tokenizer.vocab_size}) in {time.perf_counter() - t0:.2f}s",
+        file=sys.stderr,
+        flush=True,
+    )
 
+    print(f"[prepare] Encoding {len(train_docs)} train documents...", file=sys.stderr, flush=True)
+    t1 = time.perf_counter()
     train_bytes, train_chars, train_tokens = _encode_and_write_bin(
         train_docs, tokenizer, out_dir / "train.bin"
     )
+    print(
+        f"[prepare] Encoded train.bin ({train_tokens:,} tokens) in {time.perf_counter() - t1:.2f}s",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    print(f"[prepare] Encoding {len(val_docs)} val documents...", file=sys.stderr, flush=True)
+    t2 = time.perf_counter()
     val_bytes, val_chars, val_tokens = _encode_and_write_bin(
         val_docs, tokenizer, out_dir / "val.bin"
+    )
+    print(
+        f"[prepare] Encoded val.bin ({val_tokens:,} tokens) in {time.perf_counter() - t2:.2f}s",
+        file=sys.stderr,
+        flush=True,
     )
 
     total_bytes = train_bytes + val_bytes

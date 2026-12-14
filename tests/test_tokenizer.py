@@ -172,3 +172,118 @@ def test_decode_errors_parameter_preserves_strict_default() -> None:
     with pytest.raises(UnicodeDecodeError):
         tokenizer.decode(invalid_utf8_ids)
     assert tokenizer.decode(invalid_utf8_ids, errors="replace") == "a\ufffd"
+
+
+def _naive_reference_merges(corpus: list[str], vocab_size: int) -> dict[tuple[int, int], int]:
+    """Unoptimized naive BPE reference preserving exact first-seen tie-breaking."""
+    from collections import Counter
+    from src.tokenizer.bpe import BASE_VOCAB_SIZE, _merge_pair
+
+    sequences = [list(text.encode("utf-8")) for text in corpus]
+    merges: dict[tuple[int, int], int] = {}
+    for i in range(vocab_size - BASE_VOCAB_SIZE):
+        counts: Counter[tuple[int, int]] = Counter()
+        for seq in sequences:
+            for j in range(len(seq) - 1):
+                counts[(seq[j], seq[j + 1])] += 1
+        if not counts:
+            break
+        best_pair = max(counts, key=counts.__getitem__)
+        new_id = BASE_VOCAB_SIZE + i
+        merges[best_pair] = new_id
+        sequences = [_merge_pair(seq, best_pair, new_id) for seq in sequences]
+    return merges
+
+
+@pytest.mark.parametrize(
+    ("corpus", "vocab_size"),
+    [
+        # Equal-frequency tie: (ord('z'), ord('z')) appears before (ord('a'), ord('b')),
+        # even though (97, 98) < (122, 122) lexicographically.
+        (["zz cd ab", "zz ef ab"], 258),
+        # Overlapping & repeated pairs across multiple docs
+        (["aaaa", "aaaaa", "abababa", "babab"], 264),
+        # Multi-document Unicode + emojis
+        (["नमस्ते 🌍🚀 café", "café 🌍🚀 नमस्ते", "Hello café 🌍"], 275),
+        # Repeated patterns
+        (["the cat sat on the mat " * 10, "the dog sat on the log " * 10], 300),
+    ],
+)
+def test_train_matches_naive_reference_exact_merges(
+    corpus: list[str], vocab_size: int
+) -> None:
+    """Optimized train() produces identical merge rules and deterministic output."""
+    expected = _naive_reference_merges(corpus, vocab_size)
+    tok1 = train(corpus, vocab_size=vocab_size)
+    tok2 = train(corpus, vocab_size=vocab_size)
+    assert tok1._merges == expected
+    assert tok2._merges == expected
+    for doc in corpus:
+        assert tok1.encode(doc) == tok2.encode(doc)
+        assert tok1.decode(tok1.encode(doc)) == doc
+
+
+def _naive_reference_encode(merges: dict[tuple[int, int], int], text: str) -> list[int]:
+    """Unoptimized naive BPE encode scanning full sequence on every merge."""
+    from src.tokenizer.bpe import _merge_pair
+
+    ids = list(text.encode("utf-8"))
+    while len(ids) >= 2:
+        best_pair: tuple[int, int] | None = None
+        best_rank: int | None = None
+        for i in range(len(ids) - 1):
+            pair = (ids[i], ids[i + 1])
+            rank = merges.get(pair)
+            if rank is not None and (best_rank is None or rank < best_rank):
+                best_rank = rank
+                best_pair = pair
+        if best_pair is None or best_rank is None:
+            break
+        ids = _merge_pair(ids, best_pair, best_rank)
+    return ids
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "",
+        "a",
+        "aaaa",
+        "aaaaa",
+        "abababa",
+        "the cat sat on the mat and the dog sat on the log",
+        "नमस्ते 🌍🚀 café! Hello, world!",
+    ],
+)
+def test_encode_matches_naive_reference_exact_ids(sample: str) -> None:
+    """Optimized Tokenizer.encode() produces identical token IDs to naive BPE encode."""
+    corpus = [
+        "aaaa aaaaa abababa ",
+        "the cat sat on the mat " * 5,
+        "the dog sat on the log " * 5,
+        "नमस्ते 🌍🚀 café! " * 3,
+    ]
+    tok = train(corpus, vocab_size=310)
+    assert tok.encode(sample) == _naive_reference_encode(tok._merges, sample)
+    assert tok.decode(tok.encode(sample)) == sample
+
+
+def test_bpe_train_and_encode_scale_without_quadratic_stall() -> None:
+    """Training 768 merges on ~50k chars and encoding 200 docs finishes well under 10s."""
+    import time
+
+    adjectives = ("shiny", "blue", "small", "red", "wooden", "quiet", "bright", "warm")
+    nouns = ("stone", "bird", "key", "apple", "boat", "lantern", "feather", "book")
+    places = ("garden", "forest", "meadow", "river", "park", "valley", "bridge", "hill")
+    corpus = [
+        f"Story {i}: Lily found a {adjectives[i % 8]} {nouns[(i * 3) % 8]} near the {places[(i * 5) % 8]} and smiled!"
+        for i in range(600)
+    ]
+    start = time.perf_counter()
+    tok = train(corpus, vocab_size=1024)
+    encoded = [tok.encode(doc) for doc in corpus[:200]]
+    elapsed = time.perf_counter() - start
+
+    assert tok.vocab_size == 1024
+    assert all(tok.decode(ids) == doc for ids, doc in zip(encoded, corpus[:200]))
+    assert elapsed < 10.0

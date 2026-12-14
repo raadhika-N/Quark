@@ -1,7 +1,8 @@
 """Hand-written byte-level BPE tokenizer for Quark."""
 
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Iterable
+import heapq
 import json
 from pathlib import Path
 
@@ -45,20 +46,61 @@ class Tokenizer:
 
     def encode(self, text: str) -> list[int]:
         """Encode a string into a list of token IDs using learned BPE merges."""
-        ids = list(text.encode("utf-8"))
-        while len(ids) >= 2:
-            best_pair: tuple[int, int] | None = None
-            best_rank: int | None = None
-            for i in range(len(ids) - 1):
-                pair = (ids[i], ids[i + 1])
-                rank = self._merges.get(pair)
-                if rank is not None and (best_rank is None or rank < best_rank):
-                    best_rank = rank
-                    best_pair = pair
-            if best_pair is None or best_rank is None:
-                break
-            ids = _merge_pair(ids, best_pair, best_rank)
-        return ids
+        tokens = list(text.encode("utf-8"))
+        n = len(tokens)
+        if n < 2 or not self._merges:
+            return tokens
+
+        prev_idx = [-1] + list(range(n - 1))
+        next_idx = list(range(1, n)) + [-1]
+        alive = [True] * n
+        ver = [0] * n
+        merges = self._merges
+
+        heap: list[tuple[int, int, int, int]] = []
+        for i in range(n - 1):
+            rank = merges.get((tokens[i], tokens[i + 1]))
+            if rank is not None:
+                heap.append((rank, i, 0, 0))
+        heapq.heapify(heap)
+
+        while heap:
+            rank, pos, v_left, v_right = heapq.heappop(heap)
+            if not alive[pos]:
+                continue
+            nxt = next_idx[pos]
+            if nxt == -1 or not alive[nxt]:
+                continue
+            if ver[pos] != v_left or ver[nxt] != v_right:
+                continue
+            if merges.get((tokens[pos], tokens[nxt])) != rank:
+                continue
+
+            tokens[pos] = rank
+            ver[pos] += 1
+            alive[nxt] = False
+            after = next_idx[nxt]
+            next_idx[pos] = after
+            if after != -1:
+                prev_idx[after] = pos
+
+            before = prev_idx[pos]
+            if before != -1:
+                left_rank = merges.get((tokens[before], tokens[pos]))
+                if left_rank is not None:
+                    heapq.heappush(heap, (left_rank, before, ver[before], ver[pos]))
+
+            if after != -1:
+                right_rank = merges.get((tokens[pos], tokens[after]))
+                if right_rank is not None:
+                    heapq.heappush(heap, (right_rank, pos, ver[pos], ver[after]))
+
+        out: list[int] = []
+        cur = 0
+        while cur != -1:
+            out.append(tokens[cur])
+            cur = next_idx[cur]
+        return out
 
     def decode(self, ids: list[int], errors: str = "strict") -> str:
         """Decode a list of token IDs back into a UTF-8 string."""
@@ -131,6 +173,85 @@ class Tokenizer:
         return cls(merges=merges)
 
 
+def _is_valid_heap_entry(
+    neg_count: int,
+    pair: tuple[int, int],
+    pair_positions: dict[tuple[int, int], set[int]],
+) -> bool:
+    count = -neg_count
+    positions = pair_positions.get(pair)
+    return count > 0 and positions is not None and len(positions) == count
+
+
+def _pop_valid_max(
+    heap: list[tuple[int, tuple[int, int]]],
+    pair_positions: dict[tuple[int, int], set[int]],
+) -> tuple[int, tuple[int, int]] | None:
+    """Pop the top heap entry whose count matches ``len(pair_positions[pair])``."""
+    while heap:
+        neg_count, pair = heapq.heappop(heap)
+        if _is_valid_heap_entry(neg_count, pair, pair_positions):
+            return -neg_count, pair
+    return None
+
+
+def _select_best_pair(
+    heap: list[tuple[int, tuple[int, int]]],
+    pair_positions: dict[tuple[int, int], set[int]],
+) -> tuple[int, int] | None:
+    """Select the highest-frequency pair, breaking ties by first occurrence position."""
+    top = _pop_valid_max(heap, pair_positions)
+    if top is None:
+        return None
+    max_count, first_pair = top
+
+    tied: list[tuple[int, int]] = [first_pair]
+    seen_tied: set[tuple[int, int]] = {first_pair}
+    while heap and -heap[0][0] >= max_count:
+        neg_count, pair = heapq.heappop(heap)
+        if (
+            -neg_count == max_count
+            and _is_valid_heap_entry(neg_count, pair, pair_positions)
+            and pair not in seen_tied
+        ):
+            tied.append(pair)
+            seen_tied.add(pair)
+
+    if len(tied) == 1:
+        return first_pair
+
+    # Break ties identically to a fresh left-to-right scan: smallest global position wins.
+    winner = min(tied, key=lambda p: min(pair_positions[p]))
+    for p in tied:
+        if p != winner:
+            heapq.heappush(heap, (-max_count, p))
+    return winner
+
+
+def _remove_pair_pos(
+    pair_positions: dict[tuple[int, int], set[int]],
+    dirty_pairs: set[tuple[int, int]],
+    pair: tuple[int, int],
+    pos: int,
+) -> None:
+    pos_set = pair_positions.get(pair)
+    if pos_set is not None:
+        pos_set.discard(pos)
+        if not pos_set:
+            pair_positions.pop(pair, None)
+        dirty_pairs.add(pair)
+
+
+def _add_pair_pos(
+    pair_positions: dict[tuple[int, int], set[int]],
+    dirty_pairs: set[tuple[int, int]],
+    pair: tuple[int, int],
+    pos: int,
+) -> None:
+    pair_positions[pair].add(pos)
+    dirty_pairs.add(pair)
+
+
 def train(corpus_iter: Iterable[str], vocab_size: int) -> Tokenizer:
     """Train a byte-level BPE tokenizer from an iterable of text strings."""
     if vocab_size < BASE_VOCAB_SIZE:
@@ -138,22 +259,77 @@ def train(corpus_iter: Iterable[str], vocab_size: int) -> Tokenizer:
             f"vocab_size must be at least {BASE_VOCAB_SIZE}, got {vocab_size}"
         )
 
-    sequences = [list(text.encode("utf-8")) for text in corpus_iter]
+    tokens: list[int] = []
+    prev_idx: list[int] = []
+    next_idx: list[int] = []
+    for text in corpus_iter:
+        doc_bytes = text.encode("utf-8")
+        doc_len = len(doc_bytes)
+        if doc_len == 0:
+            continue
+        base = len(tokens)
+        tokens.extend(doc_bytes)
+        for offset in range(doc_len):
+            prev_idx.append(-1 if offset == 0 else base + offset - 1)
+            next_idx.append(-1 if offset == doc_len - 1 else base + offset + 1)
+
+    n = len(tokens)
+    alive = [True] * n
+    pair_positions: dict[tuple[int, int], set[int]] = defaultdict(set)
+    for pos in range(n):
+        nxt = next_idx[pos]
+        if nxt != -1:
+            pair_positions[(tokens[pos], tokens[nxt])].add(pos)
+
+    heap: list[tuple[int, tuple[int, int]]] = [
+        (-len(positions), pair) for pair, positions in pair_positions.items()
+    ]
+    heapq.heapify(heap)
+
     merges: dict[tuple[int, int], int] = {}
     num_merges = vocab_size - BASE_VOCAB_SIZE
 
     for i in range(num_merges):
-        counts: Counter[tuple[int, int]] = Counter()
-        for seq in sequences:
-            for j in range(len(seq) - 1):
-                counts[(seq[j], seq[j + 1])] += 1
-
-        if not counts:
+        best_pair = _select_best_pair(heap, pair_positions)
+        if best_pair is None:
             break
 
-        best_pair = max(counts, key=counts.__getitem__)
         new_id = BASE_VOCAB_SIZE + i
         merges[best_pair] = new_id
-        sequences = [_merge_pair(seq, best_pair, new_id) for seq in sequences]
+        p0, p1 = best_pair
+
+        positions = sorted(pair_positions.pop(best_pair, ()))
+        dirty_pairs: set[tuple[int, int]] = set()
+
+        for pos in positions:
+            if not alive[pos]:
+                continue
+            nxt = next_idx[pos]
+            if nxt == -1 or not alive[nxt] or tokens[pos] != p0 or tokens[nxt] != p1:
+                continue
+
+            before = prev_idx[pos]
+            after = next_idx[nxt]
+
+            if before != -1:
+                _remove_pair_pos(pair_positions, dirty_pairs, (tokens[before], p0), before)
+            if after != -1:
+                _remove_pair_pos(pair_positions, dirty_pairs, (p1, tokens[after]), nxt)
+
+            tokens[pos] = new_id
+            alive[nxt] = False
+            next_idx[pos] = after
+            if after != -1:
+                prev_idx[after] = pos
+
+            if before != -1:
+                _add_pair_pos(pair_positions, dirty_pairs, (tokens[before], new_id), before)
+            if after != -1:
+                _add_pair_pos(pair_positions, dirty_pairs, (new_id, tokens[after]), pos)
+
+        for p in dirty_pairs:
+            p_positions = pair_positions.get(p)
+            if p_positions:
+                heapq.heappush(heap, (-len(p_positions), p))
 
     return Tokenizer(merges=merges)
