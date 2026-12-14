@@ -1066,3 +1066,89 @@ def test_train_resume_already_completed_cleans_torn_csv_row(tmp_path: Path) -> N
     assert result["steps"] == 0
     assert log_path.read_text(encoding="utf-8") == clean_csv
 
+
+def test_train_cli_sync_log_and_survives_hf_upload_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI --sync-log uploads log alongside latest.pt and warns instead of crashing on HF outage."""
+    import yaml
+    from src.train import train as train_module
+    from src.train.checkpoint import load_checkpoint
+
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "train_log.csv"
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(_tiny_config(max_steps=2, eval_interval=2, eval_batches=1)),
+        encoding="utf-8",
+    )
+
+    uploaded: list[str] = []
+
+    def flaky_hf_sync(
+        path: Path, repo_id: str, path_in_repo: str | None = None, private: bool = True
+    ) -> None:
+        uploaded.append(path_in_repo or path.name)
+        if path.name == "latest.pt":
+            raise RuntimeError("simulated HF outage")
+
+    monkeypatch.setattr(train_module, "sync_to_hf_hub", flaky_hf_sync)
+
+    train_module.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--data-dir",
+            str(data_dir),
+            "--log-path",
+            str(log_path),
+            "--device",
+            "cpu",
+            "--checkpoint-dir",
+            str(ckpt_dir),
+            "--hf-repo-id",
+            "radhika/quark-test",
+            "--sync-log",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert "WARNING:" in captured.err
+    assert "simulated HF outage" in captured.err
+    assert (ckpt_dir / "latest.pt").exists()
+    assert load_checkpoint(ckpt_dir / "latest.pt")["step"] == 1
+    assert log_path.exists()
+    assert "latest.pt" in uploaded
+    assert "train_log.csv" in uploaded
+
+
+def test_train_records_explicit_resume_steps_sidecar(tmp_path: Path) -> None:
+    """Resuming training records the exact resume step in <log_path>.resumes.json."""
+    import json
+
+    data_dir = tmp_path / "data"
+    _write_synthetic_splits(data_dir)
+    ckpt_dir = tmp_path / "ckpt"
+    log_path = tmp_path / "train_log.csv"
+
+    train(
+        config=_tiny_config(max_steps=2, eval_interval=2, eval_batches=1),
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+    train(
+        config=_tiny_config(max_steps=4, eval_interval=2, eval_batches=1),
+        data_dir=data_dir,
+        log_path=log_path,
+        device="cpu",
+        checkpoint_dir=ckpt_dir,
+    )
+
+    resumes_path = tmp_path / "train_log.csv.resumes.json"
+    assert resumes_path.exists()
+    assert json.loads(resumes_path.read_text(encoding="utf-8")) == {"resume_steps": [2]}
+

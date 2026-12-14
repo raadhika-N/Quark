@@ -388,6 +388,33 @@ def test_sync_to_hf_hub_validates_inputs(tmp_path: Path) -> None:
         sync_to_hf_hub(ckpt_path, repo_id="   ")
 
 
+def test_sync_to_hf_hub_retries_transient_errors_and_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sync_to_hf_hub retries transient upload errors before succeeding."""
+    ckpt_path = tmp_path / "latest.pt"
+    save_checkpoint(ckpt_path, _make_sample_checkpoint(step=3))
+
+    attempts = 0
+
+    class FlakyHfApi:
+        def create_repo(self, **kwargs: Any) -> None:
+            return None
+
+        def upload_file(self, **kwargs: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise RuntimeError("transient network error")
+
+    fake_module = types.ModuleType("huggingface_hub")
+    fake_module.HfApi = FlakyHfApi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_module)
+
+    sync_to_hf_hub(ckpt_path, repo_id="radhika/quark-ckpt", max_attempts=3, retry_delay_sec=0.0)
+    assert attempts == 3
+
+
 @pytest.mark.parametrize("bad_step", [-1, True, False, 1.5, "3", None])
 def test_checkpoint_rejects_invalid_step_values(tmp_path: Path, bad_step: Any) -> None:
     """save_checkpoint and load_checkpoint reject non-integer, boolean, or negative steps."""

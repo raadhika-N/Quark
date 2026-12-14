@@ -4,9 +4,11 @@ Remote synchronization in T-06 is push-only (``sync_to_dir`` and ``sync_to_hf_hu
 Downloading/restoring remote checkpoints on startup for ephemeral runtimes is deferred to T-08.
 """
 
+import json
 import os
 import random
 import shutil
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -145,20 +147,55 @@ def sync_to_hf_hub(
     repo_id: str,
     path_in_repo: str | None = None,
     private: bool = True,
+    max_attempts: int = 3,
+    retry_delay_sec: float = 2.0,
 ) -> None:
-    """Upload a finalized checkpoint to HF Hub (lazy import, private by default, push-only)."""
+    """Upload a finalized file to HF Hub with exponential-backoff retries."""
     src_path = Path(path)
     if not src_path.exists():
         raise FileNotFoundError(f"Checkpoint file not found for sync: {src_path}")
     if not repo_id or not repo_id.strip():
         raise ValueError("repo_id must be a non-empty string")
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+    if retry_delay_sec < 0:
+        raise ValueError(f"retry_delay_sec must be >= 0, got {retry_delay_sec}")
 
     from huggingface_hub import HfApi
 
     api = HfApi()
-    api.create_repo(repo_id=repo_id, private=private, exist_ok=True)
-    api.upload_file(
-        path_or_fileobj=str(src_path),
-        path_in_repo=path_in_repo or src_path.name,
-        repo_id=repo_id,
-    )
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            api.create_repo(repo_id=repo_id, private=private, exist_ok=True)
+            api.upload_file(
+                path_or_fileobj=str(src_path),
+                path_in_repo=path_in_repo or src_path.name,
+                repo_id=repo_id,
+            )
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts and retry_delay_sec > 0:
+                time.sleep(retry_delay_sec * (2**attempt))
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def resume_sidecar_path(log_path: Path | str) -> Path:
+    """Return the sidecar JSON path storing explicit resume steps for ``log_path``."""
+    p = Path(log_path)
+    return p.with_name(f"{p.name}.resumes.json")
+
+
+def load_resume_steps(log_path: Path | str) -> list[int]:
+    """Load explicit resume steps from ``<log_path>.resumes.json`` if present."""
+    sidecar = resume_sidecar_path(log_path)
+    if not sidecar.exists():
+        return []
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        return sorted({int(s) for s in payload.get("resume_steps", [])})
+    except (OSError, ValueError, TypeError):
+        return []

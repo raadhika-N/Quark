@@ -3,8 +3,10 @@
 import argparse
 import csv
 import io
+import json
 import math
 import random
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -19,7 +21,9 @@ from src.train.checkpoint import (
     atomic_write,
     capture_rng_state,
     load_checkpoint,
+    load_resume_steps,
     restore_rng_state,
+    resume_sidecar_path,
     save_checkpoint,
     sync_to_dir,
     sync_to_hf_hub,
@@ -166,6 +170,17 @@ def _truncate_csv_after_step(log_path: Path, max_step: int) -> None:
     atomic_write(log_path, _write_csv)
 
 
+def _clear_resume_steps(log_path: Path) -> None:
+    resume_sidecar_path(log_path).unlink(missing_ok=True)
+
+
+def _record_resume_step(log_path: Path, resume_step: int) -> None:
+    existing = [s for s in load_resume_steps(log_path) if s < resume_step]
+    steps = sorted(set(existing) | {resume_step})
+    data = (json.dumps({"resume_steps": steps}) + "\n").encode("utf-8")
+    atomic_write(resume_sidecar_path(log_path), lambda f: f.write(data))
+
+
 def _save_and_sync_checkpoint(
     ckpt_path: Path,
     step: int,
@@ -309,6 +324,8 @@ def train(
         resumed_rng_state = ckpt["rng_state"]
 
     log_file_path = Path(log_path)
+    if ckpt_path is not None and not resume:
+        _clear_resume_steps(log_file_path)
     if start_step > 0:
         _truncate_csv_after_step(log_file_path, max_step=start_step - 1)
 
@@ -319,6 +336,9 @@ def train(
             "final_val_loss": None,
             "model_training_mode": model.training,
         }
+
+    if start_step > 0:
+        _record_resume_step(log_file_path, start_step)
 
     tokens_per_step = batch_size * context_length
     fixed_batch = loader.get_batch("train", step=0) if overfit_one_batch else None
@@ -492,6 +512,11 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="Optional directory (e.g. Google Drive) to atomically copy finalized checkpoints to.",
     )
+    parser.add_argument(
+        "--sync-log",
+        action="store_true",
+        help="Also sync the CSV log (and resume metadata) alongside checkpoints.",
+    )
     args = parser.parse_args(argv)
 
     if (args.sync_dir is not None or args.hf_repo_id is not None) and args.checkpoint_dir is None:
@@ -506,12 +531,27 @@ def main(argv: list[str] | None = None) -> None:
     if args.sync_dir is not None or args.hf_repo_id is not None:
         sync_dir = args.sync_dir
         hf_repo_id = args.hf_repo_id
+        log_path = args.log_path
+        sync_log = args.sync_log
 
         def _sync(ckpt_path: Path) -> None:
-            if sync_dir is not None:
-                sync_to_dir(ckpt_path, sync_dir)
-            if hf_repo_id is not None:
-                sync_to_hf_hub(ckpt_path, repo_id=hf_repo_id, private=True)
+            targets: list[Path] = [ckpt_path]
+            if sync_log:
+                for extra in (log_path, resume_sidecar_path(log_path)):
+                    if extra.exists():
+                        targets.append(extra)
+            for target in targets:
+                if sync_dir is not None:
+                    sync_to_dir(target, sync_dir)
+                if hf_repo_id is not None:
+                    try:
+                        sync_to_hf_hub(target, repo_id=hf_repo_id, private=True)
+                    except Exception as exc:
+                        print(
+                            f"WARNING: HF Hub sync failed for {target} "
+                            f"(local file preserved): {exc}",
+                            file=sys.stderr,
+                        )
 
         sync_fn = _sync
 
