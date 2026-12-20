@@ -19,6 +19,7 @@ data/
 
 # Model weights and checkpoints
 checkpoints/
+ckpt/
 *.pt
 *.pth
 *.safetensors
@@ -34,3 +35,9 @@ wandb/
 *.pem
 *.key
 hf_token.txt
+
+# Local reference and learning files
+docs/
+example-prd.md
+explanation.md
+notes.md
