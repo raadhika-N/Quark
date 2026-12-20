@@ -163,8 +163,8 @@ Items below are **Open decisions** with scheduled decide-by dates. Once resolved
 | 2 | Tokenizer approach | Hand-written BPE, Hugging Face `tokenizers` library, or both compared | 6 Dec 2026 | **Decided:** Hand-written BPE |
 | 3 | Logging tool | Weights & Biases vs. CSV + plotting script | 6 Dec 2026 | **Decided:** CSV + Matplotlib |
 | 4 | Theme | Generic English vs. Indian-language focus | 12 Dec 2026 | **Decided:** Generic English for `v0.1` pretraining (TinyStories); explore Indian-language adaptation in P1 fine-tuning |
-| 5 | Fine-tuning base model | A 0.5B-class open model (verify licenses and current availability) | 19 Dec 2026 (before returning) | Open decision |
-| 6 | Fine-tuning task | Instruction following, Hindi-English translation, code explanation, or domain Q&A (must have a measurable test set) | 20 Dec 2026 | Open decision |
+| 5 | Fine-tuning base model | A 0.5B-class open model (verify licenses and current availability) | 19 Dec 2026 (before returning) | **Decided:** `Qwen/Qwen2.5-0.5B` base model (Apache 2.0); 4-bit QLoRA default with FP16 LoRA fallback |
+| 6 | Fine-tuning task | Instruction following, Hindi-English translation, code explanation, or domain Q&A (must have a measurable test set) | 20 Dec 2026 | **Decided:** Hindi–English translation on `cfilt/iitb-english-hindi` (`CC BY-NC 4.0`, non-commercial only); fixed deterministic subset (5,000 train / 500 val / 500 test); evaluated with BLEU and chrF |
 
 ## 6. Architecture and lifecycle
 
@@ -424,3 +424,4 @@ The project is done when all **P0** criteria in Section 12 are met and the READM
 | 5 Dec 2026 | Draft v1 | Initial project draft in `notes.md` |
 | 5 Dec 2026 | Final v1.0 | Expanded into full PRD in `PRD.md` matching `example-prd.md` depth and `to-spec` synthesis (user stories, schemas, typed seams, acceptance tests, decision gates, milestones, and DoD) |
 | 20 Dec 2026 | v0.1 | Locked Open Decision #4 (Theme): Generic English for `v0.1` pretraining using TinyStories; Indian-language adaptation deferred to P1 |
+| 20 Dec 2026 | T-10 | Locked Open Decisions #5 (`Qwen/Qwen2.5-0.5B` base model, Apache 2.0, 4-bit QLoRA default / FP16 fallback) and #6 (Hindi–English translation on `cfilt/iitb-english-hindi`, `CC BY-NC 4.0` non-commercial restriction documented, fixed 5,000/500/500 deterministic splits, BLEU & chrF) |

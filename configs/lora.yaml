@@ -1,0 +1,50 @@
+# LoRA / QLoRA fine-tuning configuration (P1 / T-10)
+# Base model: Qwen/Qwen2.5-0.5B (Apache 2.0)
+# Task: English -> Hindi translation on cfilt/iitb-english-hindi (CC BY-NC 4.0, non-commercial only)
+
+seed: 42
+
+model:
+  base_model_id: "Qwen/Qwen2.5-0.5B"  # Base model (not Instruct)
+  quantization_mode: "4bit"           # "4bit" (QLoRA default) or "fp16" (LoRA fallback)
+  bnb_4bit_quant_type: "nf4"          # NormalFloat4 quantization for 4-bit weights
+  bnb_4bit_compute_dtype: "float16"   # T4 GPU supports fp16 (no bf16 hardware support)
+  bnb_4bit_use_double_quant: true     # Nested quantization to save extra VRAM
+
+lora:
+  r: 16                               # LoRA rank
+  alpha: 32                           # LoRA scaling factor (typically 2 * r)
+  dropout: 0.05                       # LoRA adapter dropout
+  target_modules:                     # Qwen2 attention and MLP linear projections
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+data:
+  dataset_id: "cfilt/iitb-english-hindi"  # CC BY-NC 4.0 (non-commercial use only)
+  dataset_revision: "main"                # Recorded HF dataset revision/branch
+  source_lang: "en"
+  target_lang: "hi"
+  train_size: 5000                        # Fixed deterministic training subset
+  val_size: 500                           # Fixed deterministic validation subset
+  test_size: 500                          # Fixed deterministic held-out test subset
+  max_seq_length: 256                     # Max tokenized sequence length
+  min_chars: 2                            # Filter empty/trivial strings
+  max_chars: 512                          # Filter noisy overly long web pairs
+  deduplicate: true                       # Remove exact duplicate (en, hi) pairs
+
+training:
+  learning_rate: 0.0002
+  batch_size: 4                           # Per-device micro-batch size for 16 GB T4
+  gradient_accumulation_steps: 4          # Effective batch size = 16
+  num_epochs: 1
+  max_steps: -1                           # -1 uses num_epochs; positive value caps steps
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  optimizer: "paged_adamw_8bit"           # Memory-efficient optimizer for 4-bit QLoRA
+  eval_steps: 50
+  save_steps: 100
