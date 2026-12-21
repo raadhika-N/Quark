@@ -3,6 +3,7 @@
 import argparse
 import gc
 import json
+import math
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -187,13 +188,38 @@ def tokenize_translation_split(
     ]
 
 
+def compute_warmup_steps(config: LoraFineTuneConfig, train_dataset_size: int) -> int:
+    """Compute optimizer warmup steps from warmup_ratio and effective training steps."""
+    if (
+        isinstance(train_dataset_size, bool)
+        or not isinstance(train_dataset_size, int)
+        or train_dataset_size < 1
+    ):
+        raise ValueError(f"train_dataset_size must be a positive int, got {train_dataset_size!r}")
+
+    train_cfg = config.training
+    if train_cfg.max_steps > 0:
+        total_steps = train_cfg.max_steps
+    else:
+        effective_batch_size = train_cfg.batch_size * train_cfg.gradient_accumulation_steps
+        steps_per_epoch = math.ceil(train_dataset_size / effective_batch_size)
+        total_steps = steps_per_epoch * train_cfg.num_epochs
+
+    return math.ceil(total_steps * train_cfg.warmup_ratio)
+
+
 def build_training_arguments(
     config: LoraFineTuneConfig,
     output_dir: str | Path,
     precision_mode: str,
+    *,
+    train_dataset_size: int | None = None,
 ) -> Any:
     """Build Hugging Face TrainingArguments from Quark's validated config."""
     from transformers import TrainingArguments
+
+    dataset_size = config.data.train_size if train_dataset_size is None else train_dataset_size
+    warmup_steps = compute_warmup_steps(config, dataset_size)
 
     train_cfg = config.training
     use_fp16 = precision_mode == "fp16" or config.model.bnb_4bit_compute_dtype == "float16"
@@ -209,7 +235,7 @@ def build_training_arguments(
         gradient_accumulation_steps=train_cfg.gradient_accumulation_steps,
         num_train_epochs=train_cfg.num_epochs,
         max_steps=train_cfg.max_steps,
-        warmup_ratio=train_cfg.warmup_ratio,
+        warmup_steps=warmup_steps,
         weight_decay=train_cfg.weight_decay,
         optim=train_cfg.optimizer,
         eval_strategy="steps",
@@ -322,7 +348,12 @@ def run_lora_training(
 
     adapter_dir = Path(output_dir)
     adapter_dir.mkdir(parents=True, exist_ok=True)
-    training_args = build_training_arguments(cfg, output_dir=adapter_dir, precision_mode=precision_mode)
+    training_args = build_training_arguments(
+        cfg,
+        output_dir=adapter_dir,
+        precision_mode=precision_mode,
+        train_dataset_size=len(train_dataset),
+    )
 
     if trainer_factory is None:
         from transformers import Trainer, default_data_collator

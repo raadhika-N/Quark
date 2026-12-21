@@ -390,9 +390,13 @@ def test_prepare_model_for_lora_raises_if_zero_trainable_params(
 
 
 class _FakeTrainingArguments:
-    """Minimal stand-in for transformers.TrainingArguments."""
+    """Minimal stand-in for transformers.TrainingArguments (5.27.1)."""
 
     def __init__(self, **kwargs: object) -> None:
+        if "warmup_ratio" in kwargs:
+            raise TypeError(
+                "TrainingArguments.__init__() got an unexpected keyword argument 'warmup_ratio'"
+            )
         self.kwargs = kwargs
         for k, v in kwargs.items():
             setattr(self, k, v)
@@ -453,7 +457,8 @@ def test_build_training_arguments_maps_config_and_precision_accurately(
     assert args.gradient_accumulation_steps == 4
     assert args.num_train_epochs == 1
     assert args.max_steps == -1
-    assert args.warmup_ratio == pytest.approx(0.05)
+    assert "warmup_ratio" not in args.kwargs
+    assert args.warmup_steps == 16
     assert args.weight_decay == pytest.approx(0.01)
     assert args.optim == "paged_adamw_8bit"
     assert args.eval_strategy == "steps"
@@ -468,6 +473,80 @@ def test_build_training_arguments_maps_config_and_precision_accurately(
     assert args.gradient_checkpointing is True
     assert args.remove_unused_columns is False
     assert args.report_to == "none"
+
+
+@pytest.mark.parametrize(
+    ("train_dataset_size", "batch_size", "grad_accum", "num_epochs", "max_steps", "warmup_ratio", "expected_warmup_steps"),
+    [
+        (5000, 4, 4, 1, -1, 0.05, 16),
+        (100, 4, 4, 2, -1, 0.05, 1),
+        (4, 4, 4, 1, -1, 0.05, 1),
+        (5000, 4, 4, 3, 100, 0.05, 5),
+        (5000, 4, 4, 1, -1, 0.0, 0),
+    ],
+)
+def test_build_training_arguments_computes_warmup_steps_without_warmup_ratio(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    train_dataset_size: int,
+    batch_size: int,
+    grad_accum: int,
+    num_epochs: int,
+    max_steps: int,
+    warmup_ratio: float,
+    expected_warmup_steps: int,
+) -> None:
+    """Computes warmup_steps from dataset size, batch size, grad accum, and epochs without warmup_ratio."""
+    from dataclasses import replace
+
+    _install_fake_transformers(monkeypatch)
+    repo_root = Path(__file__).resolve().parent.parent
+    base_cfg = load_lora_config(repo_root / "configs" / "lora.yaml")
+    cfg = replace(
+        base_cfg,
+        training=replace(
+            base_cfg.training,
+            batch_size=batch_size,
+            gradient_accumulation_steps=grad_accum,
+            num_epochs=num_epochs,
+            max_steps=max_steps,
+            warmup_ratio=warmup_ratio,
+        ),
+    )
+
+    args = build_training_arguments(
+        cfg,
+        output_dir=tmp_path / "ckpt",
+        precision_mode="4bit",
+        train_dataset_size=train_dataset_size,
+    )
+
+    assert "warmup_ratio" not in args.kwargs
+    assert args.warmup_steps == expected_warmup_steps
+    assert args.learning_rate == pytest.approx(base_cfg.training.learning_rate)
+    assert args.per_device_train_batch_size == batch_size
+    assert args.gradient_accumulation_steps == grad_accum
+    assert args.num_train_epochs == num_epochs
+    assert args.max_steps == max_steps
+
+
+def test_build_training_arguments_rejects_non_positive_train_dataset_size(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Rejects zero, negative, or boolean train_dataset_size values."""
+    _install_fake_transformers(monkeypatch)
+    repo_root = Path(__file__).resolve().parent.parent
+    cfg = load_lora_config(repo_root / "configs" / "lora.yaml")
+
+    for bad_size in (0, -5, True):
+        with pytest.raises(ValueError, match="train_dataset_size"):
+            build_training_arguments(
+                cfg,
+                output_dir=tmp_path / "ckpt",
+                precision_mode="4bit",
+                train_dataset_size=bad_size,
+            )
 
 
 def test_save_training_summary_writes_valid_json(tmp_path: Path) -> None:
@@ -583,7 +662,12 @@ def test_run_lora_training_orchestrates_end_to_end_and_saves_adapter_and_report(
     assert summary["seed"] == 42
     assert summary["lora_config"]["r"] == 16
     assert summary["training_config"]["gradient_accumulation_steps"] == 4
+    assert summary["training_config"]["warmup_ratio"] == pytest.approx(0.05)
     assert summary["training_duration_sec"] >= 0.0
+
+    trainer_args = trainer_calls["init_kwargs"]["args"]
+    assert "warmup_ratio" not in trainer_args.kwargs
+    assert trainer_args.warmup_steps == 1
 
 
 def test_run_lora_training_fails_fast_when_cuda_unavailable(
