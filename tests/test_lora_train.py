@@ -393,10 +393,11 @@ class _FakeTrainingArguments:
     """Minimal stand-in for transformers.TrainingArguments (5.27.1)."""
 
     def __init__(self, **kwargs: object) -> None:
-        if "warmup_ratio" in kwargs:
-            raise TypeError(
-                "TrainingArguments.__init__() got an unexpected keyword argument 'warmup_ratio'"
-            )
+        for unsupported in ("warmup_ratio", "save_safetensors"):
+            if unsupported in kwargs:
+                raise TypeError(
+                    f"TrainingArguments.__init__() got an unexpected keyword argument '{unsupported}'"
+                )
         self.kwargs = kwargs
         for k, v in kwargs.items():
             setattr(self, k, v)
@@ -473,6 +474,7 @@ def test_build_training_arguments_maps_config_and_precision_accurately(
     assert args.gradient_checkpointing is True
     assert args.remove_unused_columns is False
     assert args.report_to == "none"
+    assert "save_safetensors" not in args.kwargs
 
 
 @pytest.mark.parametrize(
@@ -667,7 +669,110 @@ def test_run_lora_training_orchestrates_end_to_end_and_saves_adapter_and_report(
 
     trainer_args = trainer_calls["init_kwargs"]["args"]
     assert "warmup_ratio" not in trainer_args.kwargs
+    assert "save_safetensors" not in trainer_args.kwargs
     assert trainer_args.warmup_steps == 1
+
+
+def test_run_lora_training_calls_peft_save_pretrained_with_safe_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Calls peft_model.save_pretrained with safe_serialization=True when supported."""
+    _mock_cuda_env(monkeypatch)
+    _install_fake_peft(monkeypatch, freeze_base=True, add_adapter_params=True)
+    _install_fake_transformers(monkeypatch)
+    monkeypatch.setattr("src.finetune.lora_train.is_bitsandbytes_available", lambda: True)
+
+    cfg_path = _write_small_lora_yaml(tmp_path, quantization_mode="4bit")
+    raw_examples = [
+        {"translation": {"en": f"Hello sentence {i}", "hi": f"नमस्ते वाक्य {i}"}}
+        for i in range(10)
+    ]
+    tok = FakeTokenizer(eos_token_id=2, pad_token_id=0)
+    base_model = _TinyBaseModel()
+    save_calls: list[tuple[str, bool]] = []
+
+    def _save_pretrained(save_directory: str, *, safe_serialization: bool = False) -> None:
+        save_calls.append((save_directory, safe_serialization))
+
+    base_model.save_pretrained = _save_pretrained  # type: ignore[attr-defined]
+
+    class _FakeTrainer:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def train(self) -> SimpleNamespace:
+            return SimpleNamespace(training_loss=1.0)
+
+        def evaluate(self) -> dict[str, float]:
+            return {"eval_loss": 0.9}
+
+        def save_model(self, output_dir: str) -> None:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+    adapter_dir = tmp_path / "adapter"
+    run_lora_training(
+        config_path=cfg_path,
+        output_dir=adapter_dir,
+        report_path=tmp_path / "report.json",
+        raw_examples=raw_examples,
+        tokenizer=tok,
+        base_model=base_model,
+        trainer_factory=_FakeTrainer,
+    )
+
+    assert save_calls == [(str(adapter_dir), True)]
+
+
+def test_run_lora_training_calls_peft_save_pretrained_without_safe_serialization_if_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Falls back to peft_model.save_pretrained(dir) when safe_serialization is absent."""
+    _mock_cuda_env(monkeypatch)
+    _install_fake_peft(monkeypatch, freeze_base=True, add_adapter_params=True)
+    _install_fake_transformers(monkeypatch)
+    monkeypatch.setattr("src.finetune.lora_train.is_bitsandbytes_available", lambda: True)
+
+    cfg_path = _write_small_lora_yaml(tmp_path, quantization_mode="4bit")
+    raw_examples = [
+        {"translation": {"en": f"Hello sentence {i}", "hi": f"नमस्ते वाक्य {i}"}}
+        for i in range(10)
+    ]
+    tok = FakeTokenizer(eos_token_id=2, pad_token_id=0)
+    base_model = _TinyBaseModel()
+    save_calls: list[str] = []
+
+    def _save_pretrained(save_directory: str) -> None:
+        save_calls.append(save_directory)
+
+    base_model.save_pretrained = _save_pretrained  # type: ignore[attr-defined]
+
+    class _FakeTrainer:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def train(self) -> SimpleNamespace:
+            return SimpleNamespace(training_loss=1.0)
+
+        def evaluate(self) -> dict[str, float]:
+            return {"eval_loss": 0.9}
+
+        def save_model(self, output_dir: str) -> None:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+    adapter_dir = tmp_path / "adapter"
+    run_lora_training(
+        config_path=cfg_path,
+        output_dir=adapter_dir,
+        report_path=tmp_path / "report.json",
+        raw_examples=raw_examples,
+        tokenizer=tok,
+        base_model=base_model,
+        trainer_factory=_FakeTrainer,
+    )
+
+    assert save_calls == [str(adapter_dir)]
 
 
 def test_run_lora_training_fails_fast_when_cuda_unavailable(

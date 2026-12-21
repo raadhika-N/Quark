@@ -2,6 +2,7 @@
 
 import argparse
 import gc
+import inspect
 import json
 import math
 import time
@@ -252,7 +253,6 @@ def build_training_arguments(
         logging_steps=min(10, train_cfg.eval_steps),
         report_to="none",
         remove_unused_columns=False,
-        save_safetensors=True,
     )
 
 
@@ -381,6 +381,11 @@ def run_lora_training(
     duration_sec = round(time.perf_counter() - start_time, 3)
 
     trainer.save_model(str(adapter_dir))
+    if hasattr(peft_model, "save_pretrained"):
+        if "safe_serialization" in inspect.signature(peft_model.save_pretrained).parameters:
+            peft_model.save_pretrained(str(adapter_dir), safe_serialization=True)
+        else:
+            peft_model.save_pretrained(str(adapter_dir))
     if hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(str(adapter_dir))
 
