@@ -5,11 +5,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 import sacrebleu
 import torch
+from tqdm import tqdm
 
 from src.finetune.config import LoraFineTuneConfig, load_lora_config
 from src.finetune.data import TranslationExample, prepare_translation_splits
@@ -89,7 +92,7 @@ def generate_translation(
     if pad_token_id is None:
         pad_token_id = eos_token_id
 
-    with torch.no_grad():
+    with torch.inference_mode():
         output_ids = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
@@ -105,19 +108,195 @@ def generate_translation(
     return str(tokenizer.decode(generated_ids, skip_special_tokens=True)).strip()
 
 
+def _load_prediction_checkpoint(
+    checkpoint_path: Path,
+    num_examples: int,
+) -> dict[str, dict[int, str]]:
+    """Load valid per-stage predictions from a JSONL checkpoint, ignoring corrupt lines."""
+    stages: dict[str, dict[int, str]] = {}
+    if not checkpoint_path.is_file():
+        return stages
+
+    with checkpoint_path.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+
+            stage = record.get("stage")
+            example_id = record.get("example_id")
+            prediction = record.get("prediction")
+
+            if not isinstance(stage, str) or not stage.strip():
+                continue
+            if isinstance(example_id, bool) or not isinstance(example_id, int):
+                continue
+            if example_id < 0 or example_id >= num_examples:
+                continue
+            if not isinstance(prediction, str):
+                continue
+
+            stages.setdefault(stage, {})[example_id] = prediction
+
+    return stages
+
+
+def _save_prediction_checkpoint(
+    checkpoint_path: Path,
+    stage_predictions: Mapping[str, Mapping[int, str]],
+) -> None:
+    """Atomically persist all stage predictions to a JSONL checkpoint file."""
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=checkpoint_path.parent,
+            prefix=f".{checkpoint_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            for stage in sorted(stage_predictions):
+                preds_by_id = stage_predictions[stage]
+                for example_id in sorted(preds_by_id):
+                    record = {
+                        "stage": stage,
+                        "example_id": example_id,
+                        "prediction": preds_by_id[example_id],
+                    }
+                    tmp_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, checkpoint_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _generate_batch_translations(
+    model: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    *,
+    max_new_tokens: int,
+) -> list[str]:
+    """Tokenize a batch with left-padding and decode only newly generated tokens."""
+    for prompt in prompts:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Each prompt must be a non-empty string")
+
+    eos_token_id = getattr(tokenizer, "eos_token_id", None)
+    pad_token_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_token_id is None:
+        pad_token_id = eos_token_id
+
+    has_padding_side = hasattr(tokenizer, "padding_side")
+    orig_padding_side = getattr(tokenizer, "padding_side", None)
+    has_pad_token_id = hasattr(tokenizer, "pad_token_id")
+    orig_pad_token_id = getattr(tokenizer, "pad_token_id", None)
+
+    try:
+        if has_padding_side:
+            tokenizer.padding_side = "left"
+        if has_pad_token_id and orig_pad_token_id is None and pad_token_id is not None:
+            tokenizer.pad_token_id = pad_token_id
+        inputs = tokenizer(list(prompts), return_tensors="pt", padding=True)
+    finally:
+        if has_padding_side:
+            tokenizer.padding_side = orig_padding_side
+        if has_pad_token_id and orig_pad_token_id is None:
+            tokenizer.pad_token_id = orig_pad_token_id
+
+    model_device = getattr(model, "device", None)
+    if model_device is not None:
+        inputs = {
+            k: v.to(model_device) if hasattr(v, "to") else v
+            for k, v in inputs.items()
+        }
+
+    padded_prompt_len = int(inputs["input_ids"].shape[1])
+
+    with torch.inference_mode():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=pad_token_id,
+            eos_token_id=eos_token_id,
+        )
+
+    predictions: list[str] = []
+    for row_idx in range(len(prompts)):
+        generated_ids = output_ids[row_idx][padded_prompt_len:]
+        if len(generated_ids) == 0:
+            predictions.append("")
+        else:
+            predictions.append(str(tokenizer.decode(generated_ids, skip_special_tokens=True)).strip())
+    return predictions
+
+
 def generate_translations(
     model: Any,
     tokenizer: Any,
     examples: Sequence[TranslationExample],
     *,
+    batch_size: int = 8,
     max_new_tokens: int = 128,
+    desc: str | None = None,
+    checkpoint_path: str | Path | None = None,
+    checkpoint_stage: str = "default",
 ) -> list[str]:
-    """Generate deterministic greedy translations for a sequence of examples."""
+    """Generate deterministic greedy translations in batches with optional resumable checkpointing."""
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be an int >= 1, got {batch_size!r}")
+    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
+        raise ValueError(f"max_new_tokens must be an int >= 1, got {max_new_tokens!r}")
+
+    if not examples:
+        return []
+
     model.eval()
-    return [
-        generate_translation(model, tokenizer, ex.prompt, max_new_tokens=max_new_tokens)
-        for ex in examples
-    ]
+    ckpt_file = Path(checkpoint_path) if checkpoint_path is not None else None
+    all_checkpoints = (
+        _load_prediction_checkpoint(ckpt_file, len(examples))
+        if ckpt_file is not None
+        else {}
+    )
+    completed: dict[int, str] = dict(all_checkpoints.get(checkpoint_stage, {}))
+    pending_indices = [idx for idx in range(len(examples)) if idx not in completed]
+
+    with tqdm(
+        total=len(examples),
+        initial=len(completed),
+        desc=desc or f"Evaluating ({checkpoint_stage})",
+        unit="ex",
+    ) as pbar:
+        for start in range(0, len(pending_indices), batch_size):
+            batch_indices = pending_indices[start : start + batch_size]
+            batch_prompts = [examples[idx].prompt for idx in batch_indices]
+            batch_preds = _generate_batch_translations(
+                model,
+                tokenizer,
+                batch_prompts,
+                max_new_tokens=max_new_tokens,
+            )
+            for idx, pred in zip(batch_indices, batch_preds):
+                completed[idx] = pred
+            if ckpt_file is not None:
+                all_checkpoints[checkpoint_stage] = completed
+                _save_prediction_checkpoint(ckpt_file, all_checkpoints)
+            pbar.update(len(batch_indices))
+
+    return [completed[idx] for idx in range(len(examples))]
 
 
 def _normalize_text(value: object) -> str:
@@ -238,7 +417,9 @@ def run_task_eval(
     summary_path: str | Path = "reports/task_eval_summary.json",
     predictions_path: str | Path = "reports/task_eval_predictions.jsonl",
     *,
+    batch_size: int = 8,
     max_new_tokens: int = 128,
+    checkpoint_path: str | Path | None = None,
     allow_fp16_fallback: bool = False,
     raw_examples: Iterable[Mapping[str, Any]] | None = None,
     tokenizer: Any = None,
@@ -272,12 +453,23 @@ def run_task_eval(
         if tokenizer is None:
             tokenizer = loaded_tokenizer
 
+    internal_checkpoint = checkpoint_path is None
+    active_checkpoint = (
+        Path(predictions_path).with_suffix(".checkpoint.jsonl")
+        if checkpoint_path is None
+        else Path(checkpoint_path)
+    )
+
     # Evaluate base model BEFORE attaching LoRA adapter (PeftModel wraps base_model in-place).
     base_predictions = generate_translations(
         base_model,
         tokenizer,
         test_examples,
+        batch_size=batch_size,
         max_new_tokens=max_new_tokens,
+        desc="Evaluating base model",
+        checkpoint_path=active_checkpoint,
+        checkpoint_stage="base",
     )
 
     if finetuned_model is None:
@@ -287,7 +479,11 @@ def run_task_eval(
         finetuned_model,
         tokenizer,
         test_examples,
+        batch_size=batch_size,
         max_new_tokens=max_new_tokens,
+        desc="Evaluating fine-tuned model",
+        checkpoint_path=active_checkpoint,
+        checkpoint_stage="finetuned",
     )
 
     comparison, records = compare_translation_models(
@@ -309,6 +505,8 @@ def run_task_eval(
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
     save_eval_outputs(summary, records, summary_path, predictions_path)
+    if internal_checkpoint and active_checkpoint.is_file():
+        active_checkpoint.unlink()
     return summary
 
 
@@ -333,7 +531,14 @@ def main() -> None:
         default="reports/task_eval_predictions.jsonl",
         help="Path to write per-example predictions JSONL/JSON",
     )
+    parser.add_argument("--batch-size", type=int, default=8, help="Batch size for greedy generation")
     parser.add_argument("--max-new-tokens", type=int, default=128, help="Max tokens to generate per example")
+    parser.add_argument(
+        "--checkpoint-path",
+        type=str,
+        default=None,
+        help="Optional resumable JSONL checkpoint path (preserved on completion when specified)",
+    )
     parser.add_argument(
         "--allow-fp16-fallback",
         action="store_true",
@@ -345,7 +550,9 @@ def main() -> None:
         adapter_dir=args.adapter_dir,
         summary_path=args.summary_path,
         predictions_path=args.predictions_path,
+        batch_size=args.batch_size,
         max_new_tokens=args.max_new_tokens,
+        checkpoint_path=args.checkpoint_path,
         allow_fp16_fallback=args.allow_fp16_fallback,
     )
     print(
