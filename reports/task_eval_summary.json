@@ -1,0 +1,21 @@
+{
+  "num_examples": 500,
+  "base_bleu": 0.1194,
+  "finetuned_bleu": 0.9103,
+  "bleu_improvement": 0.7909,
+  "base_chrf": 6.3877,
+  "finetuned_chrf": 12.1254,
+  "chrf_improvement": 5.7377,
+  "sacrebleu_version": "2.6.0",
+  "bleu_signature": "nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0",
+  "chrf_signature": "nrefs:1|case:mixed|eff:yes|nc:6|nw:0|space:no|version:2.6.0",
+  "base_model_id": "Qwen/Qwen2.5-0.5B",
+  "adapter_dir": "ckpt/lora_qwen25_05b",
+  "dataset_id": "cfilt/iitb-english-hindi",
+  "dataset_revision": "main",
+  "seed": 42,
+  "precision_mode": "4bit",
+  "do_sample": false,
+  "max_new_tokens": 128,
+  "timestamp_utc": "2026-12-22T08:25:57.522531+00:00"
+}

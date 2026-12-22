@@ -1,0 +1,49 @@
+{
+  "base_model_id": "Qwen/Qwen2.5-0.5B",
+  "total_parameters": 323917696,
+  "trainable_parameters": 8798208,
+  "trainable_percent": 2.7162,
+  "train_examples": 5000,
+  "val_examples": 500,
+  "training_duration_sec": 639.725,
+  "peak_vram_mb": 4799.86,
+  "final_train_loss": 3.1012845980893275,
+  "final_val_loss": 2.9443438053131104,
+  "precision_mode": "4bit",
+  "quantization": {
+    "quant_type": "nf4",
+    "compute_dtype": "float16",
+    "use_double_quant": true
+  },
+  "lora_config": {
+    "r": 16,
+    "alpha": 32,
+    "dropout": 0.05,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ]
+  },
+  "training_config": {
+    "learning_rate": 0.0002,
+    "batch_size": 4,
+    "gradient_accumulation_steps": 4,
+    "num_epochs": 1,
+    "max_steps": -1,
+    "warmup_ratio": 0.05,
+    "weight_decay": 0.01,
+    "optimizer": "paged_adamw_8bit",
+    "eval_steps": 50,
+    "save_steps": 100
+  },
+  "seed": 42,
+  "dataset_id": "cfilt/iitb-english-hindi",
+  "dataset_revision": "main",
+  "adapter_dir": "ckpt/lora_qwen25_05b",
+  "timestamp_utc": "2026-12-22T07:45:53.794646+00:00"
+}
