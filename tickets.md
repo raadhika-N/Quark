@@ -155,10 +155,11 @@ T-01 ─┬─► T-02 ──► T-03 ─┐
 - **Target:** 21–22 Dec (~4 hrs + GPU run)
 - **Blocked by:** T-10
 - **Blocks:** T-12
+- **Status:** DONE
 - **Description:** Implement `src/finetune/lora_train.py` (LoRA or 4-bit QLoRA on 16 GB T4, logging trainable params, training time, peak memory) and `src/eval/task_eval.py` (fixed test-set comparison across un-tuned base model, fine-tuned adapter, and optional prompt-only baseline). Run fine-tuning and evaluation on Kaggle/Colab T4.
 - **Acceptance Criteria:**
-  - Base vs. fine-tuned metrics, trainable parameter count, training time, and peak VRAM recorded in `reports/`.
-  - Measurable improvement over base model on the fixed test set.
+  - [x] Base vs. fine-tuned metrics, trainable parameter count, training time, and peak VRAM recorded in `reports/` (`reports/lora_train_summary.json`, `reports/task_eval_summary.json`, `reports/task_eval_predictions.jsonl`).
+  - [x] Measurable improvement over base model on the fixed 500-example test set (`BLEU: 0.1194 -> 0.9103`, `chrF: 6.3877 -> 12.1254`; absolute translation quality remains poor and is analyzed in T-12).
 - **Expected Outcome:** Fine-tuned 0.5B LoRA adapter and quantitative before/after comparison.
 
 ---
