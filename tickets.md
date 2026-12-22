@@ -168,9 +168,10 @@ T-01 ─┬─► T-02 ──► T-03 ─┐
 - **Target:** 23 Dec (~3–4 hrs)
 - **Blocked by:** T-11
 - **Blocks:** T-15
+- **Status:** DONE
 - **Description:** Implement `src/eval/error_analysis.py` to export failure predictions from `task_eval.py`, then inspect and categorize at least 20 failure cases from the fine-tuned model in `reports/`.
 - **Acceptance Criteria:**
-  - Report contains >= 20 concrete failure cases grouped by failure category with explanations.
+  - [x] Report contains >= 20 concrete failure cases grouped by failure category with explanations (`reports/error_analysis.md` with 28 categorized cases across 6 categories; candidates exported to `reports/error_analysis_candidates.json`).
 - **Expected Outcome:** Honest qualitative and error-taxonomy analysis of fine-tuning limitations.
 
 ---
