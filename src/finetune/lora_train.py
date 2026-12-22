@@ -265,6 +265,25 @@ def save_training_summary(summary: Mapping[str, Any], report_path: str | Path) -
     return out_path
 
 
+def extract_last_logged_train_loss(trainer: Any) -> float | None:
+    """Return the latest finite step 'loss' from trainer.state.log_history, if present."""
+    state = getattr(trainer, "state", None)
+    log_history = getattr(state, "log_history", None)
+    if not isinstance(log_history, Sequence) or isinstance(log_history, (str, bytes)):
+        return None
+
+    for entry in reversed(log_history):
+        if not isinstance(entry, Mapping):
+            continue
+        loss_val = entry.get("loss")
+        if isinstance(loss_val, bool) or not isinstance(loss_val, (int, float)):
+            continue
+        fval = float(loss_val)
+        if math.isfinite(fval):
+            return fval
+    return None
+
+
 def _load_base_model_and_tokenizer(
     config: LoraFineTuneConfig,
     precision_mode: str,
@@ -403,6 +422,9 @@ def run_lora_training(
             "use_double_quant": cfg.model.bnb_4bit_use_double_quant,
         }
 
+    mean_train_loss = float(train_result.training_loss)
+    last_logged_train_loss = extract_last_logged_train_loss(trainer)
+
     summary: dict[str, Any] = {
         "base_model_id": cfg.model.base_model_id,
         "total_parameters": param_counts.total_params,
@@ -412,7 +434,10 @@ def run_lora_training(
         "val_examples": len(val_dataset),
         "training_duration_sec": duration_sec,
         "peak_vram_mb": peak_vram_mb,
-        "final_train_loss": float(train_result.training_loss),
+        # Trainer.train().training_loss is the run-wide mean; final_train_loss is kept for compatibility.
+        "final_train_loss": mean_train_loss,
+        "mean_train_loss": mean_train_loss,
+        "last_logged_train_loss": last_logged_train_loss,
         "final_val_loss": float(eval_metrics["eval_loss"]),
         "precision_mode": precision_mode,
         "quantization": quant_info,

@@ -17,6 +17,7 @@ from src.finetune.lora_train import (
     build_lora_config,
     build_training_arguments,
     count_trainable_parameters,
+    extract_last_logged_train_loss,
     prepare_model_for_lora,
     run_lora_training,
     save_training_summary,
@@ -807,3 +808,88 @@ def test_run_lora_training_never_silently_falls_back_from_4bit(
             report_path=tmp_path / "report.json",
             allow_fp16_fallback=False,
         )
+
+
+def test_extract_last_logged_train_loss_reads_latest_finite_step_loss() -> None:
+    """Extracts the last logged 'loss' entry, ignoring eval/summary/invalid records."""
+    trainer = SimpleNamespace(
+        state=SimpleNamespace(
+            log_history=[
+                {"loss": 3.812, "step": 10},
+                {"eval_loss": 3.401, "step": 50},
+                {"loss": 2.957822, "step": 310},
+                {"eval_loss": 2.9443438, "step": 313},
+                {"train_loss": 3.101284, "step": 313},
+            ]
+        )
+    )
+    assert extract_last_logged_train_loss(trainer) == pytest.approx(2.957822)
+
+    # Skips non-finite or boolean loss entries and falls back to earlier valid entry
+    trainer_with_bad_tail = SimpleNamespace(
+        state=SimpleNamespace(
+            log_history=[
+                {"loss": 3.25, "step": 100},
+                {"loss": float("nan"), "step": 110},
+                {"loss": True, "step": 120},
+            ]
+        )
+    )
+    assert extract_last_logged_train_loss(trainer_with_bad_tail) == pytest.approx(3.25)
+
+    assert extract_last_logged_train_loss(SimpleNamespace()) is None
+    assert extract_last_logged_train_loss(SimpleNamespace(state=SimpleNamespace(log_history=[]))) is None
+
+
+def test_run_lora_training_reports_mean_and_last_logged_train_loss_distinctly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Preserves final_train_loss while distinguishing mean_train_loss and last_logged_train_loss."""
+    _mock_cuda_env(monkeypatch, peak_bytes=512 * 1024 * 1024)
+    _install_fake_peft(monkeypatch, freeze_base=True, add_adapter_params=True)
+    _install_fake_transformers(monkeypatch)
+    monkeypatch.setattr("src.finetune.lora_train.is_bitsandbytes_available", lambda: True)
+
+    cfg_path = _write_small_lora_yaml(tmp_path, quantization_mode="4bit")
+    raw_examples = [
+        {"translation": {"en": f"Hello sentence {i}", "hi": f"नमस्ते वाक्य {i}"}}
+        for i in range(10)
+    ]
+    tok = FakeTokenizer(eos_token_id=2, pad_token_id=0)
+    base_model = _TinyBaseModel()
+
+    class _FakeTrainerWithHistory:
+        def __init__(self, **kwargs: object) -> None:
+            self.model = kwargs["model"]
+            self.state = SimpleNamespace(
+                log_history=[
+                    {"loss": 3.9, "step": 1},
+                    {"loss": 2.957822, "step": 2},
+                    {"train_loss": 3.101284, "step": 2},
+                ]
+            )
+
+        def train(self) -> SimpleNamespace:
+            return SimpleNamespace(training_loss=3.101284)
+
+        def evaluate(self) -> dict[str, float]:
+            return {"eval_loss": 2.9443438}
+
+        def save_model(self, output_dir: str) -> None:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+            (Path(output_dir) / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+    summary = run_lora_training(
+        config_path=cfg_path,
+        output_dir=tmp_path / "adapter",
+        report_path=tmp_path / "reports" / "lora_train_summary.json",
+        raw_examples=raw_examples,
+        tokenizer=tok,
+        base_model=base_model,
+        trainer_factory=_FakeTrainerWithHistory,
+    )
+
+    assert summary["final_train_loss"] == pytest.approx(3.101284)
+    assert summary["mean_train_loss"] == pytest.approx(3.101284)
+    assert summary["last_logged_train_loss"] == pytest.approx(2.957822)

@@ -597,3 +597,117 @@ def test_run_task_eval_checkpoint_cleanup_and_tqdm_progress(
         finetuned_model=ft_model,
     )
     assert user_ckpt.is_file()
+
+
+def test_generate_translation_defaults_omit_optional_repetition_controls() -> None:
+    """Default generation omits repetition_penalty and no_repeat_ngram_size to preserve behavior."""
+    tok = _FakeGenTokenizer()
+    model = _FakeCausalLM(tok, response_text="नमस्ते")
+    examples = [TranslationExample("Hi", "नमस्ते", "Translate: Hi\nHindi:", "t")]
+
+    generate_translation(model, tok, examples[0].prompt, max_new_tokens=32)
+    generate_translations(model, tok, examples, batch_size=1, max_new_tokens=32)
+
+    assert len(model.generate_calls) == 2
+    for call in model.generate_calls:
+        assert "repetition_penalty" not in call
+        assert "no_repeat_ngram_size" not in call
+
+
+def test_generate_translation_and_batch_pass_custom_repetition_controls() -> None:
+    """Single and batched generation forward identical repetition_penalty and no_repeat_ngram_size."""
+    tok = _FakeGenTokenizer()
+    model = _FakeCausalLM(tok, response_text="नमस्ते")
+    examples = [TranslationExample("Hi", "नमस्ते", "Translate: Hi\nHindi:", "t")]
+
+    generate_translation(
+        model,
+        tok,
+        examples[0].prompt,
+        max_new_tokens=32,
+        repetition_penalty=1.2,
+        no_repeat_ngram_size=3,
+    )
+    generate_translations(
+        model,
+        tok,
+        examples,
+        batch_size=1,
+        max_new_tokens=32,
+        repetition_penalty=1.2,
+        no_repeat_ngram_size=3,
+    )
+
+    assert len(model.generate_calls) == 2
+    for call in model.generate_calls:
+        assert call["repetition_penalty"] == pytest.approx(1.2)
+        assert call["no_repeat_ngram_size"] == 3
+
+
+@pytest.mark.parametrize("bad_penalty", [0.9, 0.0, -1.0, float("nan"), float("inf"), True, "1.2"])
+def test_generation_rejects_invalid_repetition_penalty(bad_penalty: object) -> None:
+    """Invalid repetition_penalty values raise ValueError in single and batched generation."""
+    tok = _FakeGenTokenizer()
+    model = _FakeCausalLM(tok, response_text="नमस्ते")
+    prompt = "Translate: Hi\nHindi:"
+
+    with pytest.raises(ValueError, match="repetition_penalty"):
+        generate_translation(model, tok, prompt, repetition_penalty=bad_penalty)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="repetition_penalty"):
+        generate_translations(model, tok, [], repetition_penalty=bad_penalty)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_ngram", [0, -1, 1.5, True, "3"])
+def test_generation_rejects_invalid_no_repeat_ngram_size(bad_ngram: object) -> None:
+    """Invalid no_repeat_ngram_size values raise ValueError in single and batched generation."""
+    tok = _FakeGenTokenizer()
+    model = _FakeCausalLM(tok, response_text="नमस्ते")
+    prompt = "Translate: Hi\nHindi:"
+
+    with pytest.raises(ValueError, match="no_repeat_ngram_size"):
+        generate_translation(model, tok, prompt, no_repeat_ngram_size=bad_ngram)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="no_repeat_ngram_size"):
+        generate_translations(model, tok, [], no_repeat_ngram_size=bad_ngram)  # type: ignore[arg-type]
+
+
+def test_run_task_eval_forwards_and_records_repetition_controls(tmp_path: Path) -> None:
+    """run_task_eval forwards repetition controls to both models and records them in summary."""
+    repo_root = Path(__file__).resolve().parent.parent
+    raw = yaml.safe_load((repo_root / "configs" / "lora.yaml").read_text(encoding="utf-8"))
+    raw["model"]["quantization_mode"] = "fp16"
+    raw["data"]["train_size"] = 2
+    raw["data"]["val_size"] = 2
+    raw["data"]["test_size"] = 2
+    cfg_path = tmp_path / "lora_eval.yaml"
+    cfg_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    raw_examples = [
+        {"translation": {"en": f"Sentence {i}", "hi": f"वाक्य {i} अनुवाद"}}
+        for i in range(8)
+    ]
+
+    tok = _FakeGenTokenizer()
+    base_model = _FakeCausalLM(tok, response_text="गलत")
+    ft_model = _FakeCausalLM(tok, response_text="वाक्य 0 अनुवाद")
+
+    summary = run_task_eval(
+        config_path=cfg_path,
+        adapter_dir=tmp_path / "unused",
+        summary_path=tmp_path / "reports" / "summary.json",
+        predictions_path=tmp_path / "reports" / "preds.jsonl",
+        raw_examples=raw_examples,
+        tokenizer=tok,
+        base_model=base_model,
+        finetuned_model=ft_model,
+        repetition_penalty=1.15,
+        no_repeat_ngram_size=3,
+    )
+
+    assert base_model.generate_calls[0]["repetition_penalty"] == pytest.approx(1.15)
+    assert base_model.generate_calls[0]["no_repeat_ngram_size"] == 3
+    assert ft_model.generate_calls[0]["repetition_penalty"] == pytest.approx(1.15)
+    assert ft_model.generate_calls[0]["no_repeat_ngram_size"] == 3
+    assert summary["repetition_penalty"] == pytest.approx(1.15)
+    assert summary["no_repeat_ngram_size"] == 3

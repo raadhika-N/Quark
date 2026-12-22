@@ -5,6 +5,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -63,18 +64,75 @@ def load_lora_adapter_model(base_model: Any, adapter_dir: str | Path) -> Any:
     return model
 
 
+def _build_generation_kwargs(
+    *,
+    max_new_tokens: int,
+    pad_token_id: int | None,
+    eos_token_id: int | None,
+    repetition_penalty: float | None = None,
+    no_repeat_ngram_size: int | None = None,
+) -> dict[str, Any]:
+    """Validate and build deterministic greedy generation kwargs."""
+    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
+        raise ValueError(f"max_new_tokens must be an int >= 1, got {max_new_tokens!r}")
+    if repetition_penalty is not None:
+        if (
+            isinstance(repetition_penalty, bool)
+            or not isinstance(repetition_penalty, (int, float))
+            or not math.isfinite(repetition_penalty)
+            or repetition_penalty < 1.0
+        ):
+            raise ValueError(
+                f"repetition_penalty must be a finite float >= 1.0, got {repetition_penalty!r}"
+            )
+    if no_repeat_ngram_size is not None:
+        if (
+            isinstance(no_repeat_ngram_size, bool)
+            or not isinstance(no_repeat_ngram_size, int)
+            or no_repeat_ngram_size < 1
+        ):
+            raise ValueError(
+                f"no_repeat_ngram_size must be an int >= 1, got {no_repeat_ngram_size!r}"
+            )
+
+    kwargs: dict[str, Any] = {
+        "max_new_tokens": max_new_tokens,
+        "do_sample": False,
+        "pad_token_id": pad_token_id,
+        "eos_token_id": eos_token_id,
+    }
+    if repetition_penalty is not None:
+        kwargs["repetition_penalty"] = float(repetition_penalty)
+    if no_repeat_ngram_size is not None:
+        kwargs["no_repeat_ngram_size"] = no_repeat_ngram_size
+    return kwargs
+
+
 def generate_translation(
     model: Any,
     tokenizer: Any,
     prompt: str,
     *,
     max_new_tokens: int = 128,
+    repetition_penalty: float | None = None,
+    no_repeat_ngram_size: int | None = None,
 ) -> str:
     """Generate a deterministic greedy translation with prompt tokens excluded."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
-    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
-        raise ValueError(f"max_new_tokens must be an int >= 1, got {max_new_tokens!r}")
+
+    eos_token_id = getattr(tokenizer, "eos_token_id", None)
+    pad_token_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_token_id is None:
+        pad_token_id = eos_token_id
+
+    gen_kwargs = _build_generation_kwargs(
+        max_new_tokens=max_new_tokens,
+        pad_token_id=pad_token_id,
+        eos_token_id=eos_token_id,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+    )
 
     inputs = tokenizer(prompt, return_tensors="pt")
     model_device = getattr(model, "device", None)
@@ -87,19 +145,8 @@ def generate_translation(
     input_ids = inputs["input_ids"]
     prompt_len = int(input_ids.shape[1])
 
-    eos_token_id = getattr(tokenizer, "eos_token_id", None)
-    pad_token_id = getattr(tokenizer, "pad_token_id", None)
-    if pad_token_id is None:
-        pad_token_id = eos_token_id
-
     with torch.inference_mode():
-        output_ids = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=pad_token_id,
-            eos_token_id=eos_token_id,
-        )
+        output_ids = model.generate(**inputs, **gen_kwargs)
 
     # Slice off prompt tokens so the English prompt is never included in the decoded output.
     generated_ids = output_ids[0][prompt_len:]
@@ -188,6 +235,8 @@ def _generate_batch_translations(
     prompts: Sequence[str],
     *,
     max_new_tokens: int,
+    repetition_penalty: float | None = None,
+    no_repeat_ngram_size: int | None = None,
 ) -> list[str]:
     """Tokenize a batch with left-padding and decode only newly generated tokens."""
     for prompt in prompts:
@@ -198,6 +247,14 @@ def _generate_batch_translations(
     pad_token_id = getattr(tokenizer, "pad_token_id", None)
     if pad_token_id is None:
         pad_token_id = eos_token_id
+
+    gen_kwargs = _build_generation_kwargs(
+        max_new_tokens=max_new_tokens,
+        pad_token_id=pad_token_id,
+        eos_token_id=eos_token_id,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+    )
 
     has_padding_side = hasattr(tokenizer, "padding_side")
     orig_padding_side = getattr(tokenizer, "padding_side", None)
@@ -226,13 +283,7 @@ def _generate_batch_translations(
     padded_prompt_len = int(inputs["input_ids"].shape[1])
 
     with torch.inference_mode():
-        output_ids = model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=pad_token_id,
-            eos_token_id=eos_token_id,
-        )
+        output_ids = model.generate(**inputs, **gen_kwargs)
 
     predictions: list[str] = []
     for row_idx in range(len(prompts)):
@@ -251,6 +302,8 @@ def generate_translations(
     *,
     batch_size: int = 8,
     max_new_tokens: int = 128,
+    repetition_penalty: float | None = None,
+    no_repeat_ngram_size: int | None = None,
     desc: str | None = None,
     checkpoint_path: str | Path | None = None,
     checkpoint_stage: str = "default",
@@ -258,8 +311,13 @@ def generate_translations(
     """Generate deterministic greedy translations in batches with optional resumable checkpointing."""
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError(f"batch_size must be an int >= 1, got {batch_size!r}")
-    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
-        raise ValueError(f"max_new_tokens must be an int >= 1, got {max_new_tokens!r}")
+    _build_generation_kwargs(
+        max_new_tokens=max_new_tokens,
+        pad_token_id=None,
+        eos_token_id=None,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+    )
 
     if not examples:
         return []
@@ -288,6 +346,8 @@ def generate_translations(
                 tokenizer,
                 batch_prompts,
                 max_new_tokens=max_new_tokens,
+                repetition_penalty=repetition_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
             )
             for idx, pred in zip(batch_indices, batch_preds):
                 completed[idx] = pred
@@ -419,6 +479,8 @@ def run_task_eval(
     *,
     batch_size: int = 8,
     max_new_tokens: int = 128,
+    repetition_penalty: float | None = None,
+    no_repeat_ngram_size: int | None = None,
     checkpoint_path: str | Path | None = None,
     allow_fp16_fallback: bool = False,
     raw_examples: Iterable[Mapping[str, Any]] | None = None,
@@ -427,6 +489,13 @@ def run_task_eval(
     finetuned_model: Any = None,
 ) -> dict[str, Any]:
     """Evaluate base vs. fine-tuned LoRA adapter on the fixed deterministic test split."""
+    _build_generation_kwargs(
+        max_new_tokens=max_new_tokens,
+        pad_token_id=None,
+        eos_token_id=None,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+    )
     cfg = load_lora_config(config_path)
     precision_mode = resolve_precision_mode(
         configured_mode=cfg.model.quantization_mode,
@@ -467,6 +536,8 @@ def run_task_eval(
         test_examples,
         batch_size=batch_size,
         max_new_tokens=max_new_tokens,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
         desc="Evaluating base model",
         checkpoint_path=active_checkpoint,
         checkpoint_stage="base",
@@ -481,6 +552,8 @@ def run_task_eval(
         test_examples,
         batch_size=batch_size,
         max_new_tokens=max_new_tokens,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
         desc="Evaluating fine-tuned model",
         checkpoint_path=active_checkpoint,
         checkpoint_stage="finetuned",
@@ -502,6 +575,8 @@ def run_task_eval(
         "precision_mode": precision_mode,
         "do_sample": False,
         "max_new_tokens": max_new_tokens,
+        "repetition_penalty": repetition_penalty,
+        "no_repeat_ngram_size": no_repeat_ngram_size,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     }
     save_eval_outputs(summary, records, summary_path, predictions_path)
@@ -534,6 +609,18 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8, help="Batch size for greedy generation")
     parser.add_argument("--max-new-tokens", type=int, default=128, help="Max tokens to generate per example")
     parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=None,
+        help="Optional repetition penalty (>= 1.0) for greedy generation",
+    )
+    parser.add_argument(
+        "--no-repeat-ngram-size",
+        type=int,
+        default=None,
+        help="Optional n-gram size (>= 1) to block exact repeats during generation",
+    )
+    parser.add_argument(
         "--checkpoint-path",
         type=str,
         default=None,
@@ -552,6 +639,8 @@ def main() -> None:
         predictions_path=args.predictions_path,
         batch_size=args.batch_size,
         max_new_tokens=args.max_new_tokens,
+        repetition_penalty=args.repetition_penalty,
+        no_repeat_ngram_size=args.no_repeat_ngram_size,
         checkpoint_path=args.checkpoint_path,
         allow_fp16_fallback=args.allow_fp16_fallback,
     )
